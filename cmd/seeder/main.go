@@ -291,6 +291,15 @@ func (s *Seeder) fetchMessages(ctx context.Context) ([]*discordgo.Message, error
 		"batch_size", s.batchSize,
 	)
 
+	// Discord rejects combining before and after: when both are supplied the
+	// API honours after and ignores before. Forward mode (paging newer than a
+	// known message) and backward mode (walking history from newest) therefore
+	// need different cursors, and only one bound may be sent per request.
+	forward := afterID != ""
+	if forward && beforeID != "" {
+		return nil, fmt.Errorf("-before and -after are mutually exclusive")
+	}
+
 	for {
 		// Check for cancellation
 		select {
@@ -328,9 +337,22 @@ func (s *Seeder) fetchMessages(ctx context.Context) ([]*discordgo.Message, error
 			break
 		}
 
-		// Update pagination cursor
-		// Discord returns messages in reverse chronological order (newest first)
-		beforeID = messages[len(messages)-1].ID
+		// A short batch means the bound was reached; another request would
+		// return the same window and spin forever.
+		if len(messages) < s.batchSize {
+			s.logger.Info("Reached end of available messages")
+			break
+		}
+
+		// Update pagination cursor. Discord always sorts a response
+		// newest-first, but after returns the OLDEST window above the bound,
+		// so forward paging advances the high-water mark to the newest message
+		// seen (index 0) while backward paging steps down from the oldest.
+		if forward {
+			afterID = messages[0].ID
+		} else {
+			beforeID = messages[len(messages)-1].ID
+		}
 
 		// Rate limiting: Discord allows 50 requests per second, but be conservative
 		time.Sleep(100 * time.Millisecond)
