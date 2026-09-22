@@ -43,6 +43,12 @@ services:
         condition: service_healthy
     networks:
       - backend
+    healthcheck:
+      test: ["CMD-SHELL", "test -f /tmp/bot-heartbeat && test $$(( $$(date +%s) - $$(cat /tmp/bot-heartbeat) )) -lt 120"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
     logging:
       driver: "json-file"
       options:

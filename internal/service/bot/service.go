@@ -10,7 +10,9 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
+	"time"
 
 	"github.com/bwmarrin/discordgo"
 )
@@ -87,6 +89,10 @@ func (s *BotService) Start() error {
 
 	s.logger.Info("Discord bot connected successfully")
 
+	// Start the gateway watchdog so a dead websocket becomes a stale
+	// heartbeat file, which the Docker healthcheck turns into a restart.
+	go s.gatewayWatchdog()
+
 	// Wait for interrupt signal
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
@@ -109,6 +115,87 @@ func (s *BotService) Stop() error {
 
 	s.logger.Info("Discord bot stopped")
 	return nil
+}
+
+const (
+	// heartbeatFile is written only while the Discord gateway is confirmed
+	// live. The Docker healthcheck reads it to detect a zombied bot.
+	heartbeatFile = "/tmp/bot-heartbeat"
+
+	// heartbeatInterval is how often the gateway is checked.
+	heartbeatInterval = 30 * time.Second
+
+	// ackGracePeriod is how long the gateway may go without a heartbeat ACK
+	// before it is treated as dead. Discord's gateway heartbeat interval is
+	// ~41s, so this allows roughly two missed ACKs.
+	ackGracePeriod = 120 * time.Second
+)
+
+// gatewayWatchdog writes a heartbeat file only while the Discord gateway is
+// actually connected.
+//
+// This exists because discordgo's internal reconnect loop can wedge: reconnect()
+// is called synchronously from listen()/heartbeat(), and if a Close()/reconnect()
+// race leaves s.wsConn non-nil, every retry short-circuits on ErrWSAlreadyOpen
+// and returns. The loop exits silently, the process stays healthy, and the bot
+// stops receiving messages with no further log output. That failure mode ran
+// undetected from 2026-09-15 to 2026-09-22.
+//
+// Liveness is judged on heartbeat ACKs rather than the mere existence of a
+// connection, so a socket that is open but not being serviced still trips it.
+func (s *BotService) gatewayWatchdog() {
+	ticker := time.NewTicker(heartbeatInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-s.ctx.Done():
+			s.logger.Info("Gateway watchdog stopped")
+			return
+		case <-ticker.C:
+			if s.gatewayHealthy() {
+				s.writeHeartbeat()
+			}
+		}
+	}
+}
+
+// gatewayHealthy reports whether the Discord gateway connection is live.
+func (s *BotService) gatewayHealthy() bool {
+	if s.session == nil {
+		return false
+	}
+
+	// DataReady is cleared by discordgo when the connection drops.
+	s.session.RLock()
+	dataReady := s.session.DataReady
+	lastAck := s.session.LastHeartbeatAck
+	s.session.RUnlock()
+
+	if !dataReady {
+		s.logger.Warn("Gateway watchdog: session not ready, withholding heartbeat")
+		return false
+	}
+
+	// A connection can linger while ACKs have stopped arriving; treat a
+	// stale ACK as dead so the healthcheck restarts us.
+	if age := time.Since(lastAck); age > ackGracePeriod {
+		s.logger.Warn("Gateway watchdog: no heartbeat ACK, withholding heartbeat",
+			"ack_age", age.Round(time.Second),
+			"grace_period", ackGracePeriod,
+		)
+		return false
+	}
+
+	return true
+}
+
+// writeHeartbeat writes the current unix timestamp to the heartbeat file.
+func (s *BotService) writeHeartbeat() {
+	ts := strconv.FormatInt(time.Now().Unix(), 10)
+	if err := os.WriteFile(heartbeatFile, []byte(ts), 0644); err != nil {
+		s.logger.Warn("Failed to write heartbeat", "error", err)
+	}
 }
 
 func (s *BotService) registerHandlers() {
