@@ -1,16 +1,21 @@
 import { Search, X, LogOut } from "lucide-react";
 import { useSearchParams, useNavigate } from "react-router";
 import { useState, useRef, useEffect } from "react";
-import { KnokFmLogo, KnokStar } from "./icons";
+import { KnockermixSmiley, KnokFmLogo, KnokStar } from "./icons";
 import { useAdmin } from "../contexts/AdminContext";
 
 export function Header() {
   const [searchParams, setSearchParams] = useSearchParams();
   const searchQuery = searchParams.get("q") || "";
+  const knockermixOnly = searchParams.has("knockermix");
   const [isSearchOpen, setIsSearchOpen] = useState(!!searchQuery);
   const inputRef = useRef<HTMLInputElement>(null);
   const { isAdmin, logout } = useAdmin();
   const navigate = useNavigate();
+
+  // Search and random keep the knockermix filter on; the logo clears everything
+  const withFilter = (params: Record<string, string>) =>
+    knockermixOnly ? { ...params, knockermix: "1" } : params;
 
   // Open search if there's a query in URL
   useEffect(() => {
@@ -27,9 +32,9 @@ export function Header() {
   const handleSearchChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const value = e.target.value;
     if (value.trim()) {
-      setSearchParams({ q: value });
+      setSearchParams(withFilter({ q: value }));
     } else {
-      setSearchParams({});
+      setSearchParams(withFilter({}));
     }
   };
 
@@ -39,13 +44,18 @@ export function Header() {
 
   const closeSearch = () => {
     setIsSearchOpen(false);
-    setSearchParams({});
+    setSearchParams(withFilter({}));
+  };
+
+  const toggleKnockermix = () => {
+    // Drops any random knok so the filtered list shows
+    setSearchParams(knockermixOnly ? {} : { knockermix: "1" });
   };
 
   const handleRandomKnok = () => {
     // Close search if open and set random parameter with timestamp
     setIsSearchOpen(false);
-    setSearchParams({ random: Date.now().toString() });
+    setSearchParams(withFilter({ random: Date.now().toString() }));
   };
 
   const handleHomeClick = () => {
@@ -93,6 +103,18 @@ export function Header() {
               <span className="hidden sm:inline">Exit Admin</span>
             </button>
           )}
+
+          <button
+            onClick={toggleKnockermix}
+            className={`flex items-center justify-center p-1.5 text-knok-accent hover:text-knok-accent/80 transition-opacity duration-300 cursor-pointer ${
+              isSearchOpen ? "opacity-0 pointer-events-none" : "opacity-100"
+            }`}
+            aria-label="Show only knockermixes"
+            aria-pressed={knockermixOnly}
+            title={knockermixOnly ? "Show all knoks" : "Show only knockermixes"}
+          >
+            <KnockermixSmiley className="h-7 w-7" filled={knockermixOnly} />
+          </button>
 
           <button
             onClick={handleRandomKnok}

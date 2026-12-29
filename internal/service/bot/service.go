@@ -28,7 +28,6 @@ type BotService struct {
 	config      *config.Config
 	logger      *slog.Logger
 	session     *discordgo.Session
-	queueRepo   domain.QueueRepository
 	knokRepo    domain.KnokRepository // Optional - for storing knoks
 	serverRepo  domain.ServerRepository
 	urlDetector *urldetector.Detector
@@ -42,7 +41,6 @@ type BotService struct {
 func New(
 	config *config.Config,
 	logger *slog.Logger,
-	queueRepo domain.QueueRepository,
 	knokRepo domain.KnokRepository, // Optional - can be nil
 	serverRepo domain.ServerRepository,
 	platformLoader PlatformLoader,
@@ -52,7 +50,6 @@ func New(
 	botService := &BotService{
 		config:      config,
 		logger:      logger,
-		queueRepo:   queueRepo,
 		knokRepo:    knokRepo,
 		serverRepo:  serverRepo,
 		urlDetector: urldetector.New(platformLoader, urlresolver.New(logger), logger),
@@ -89,8 +86,8 @@ func (s *BotService) Start() error {
 
 	s.logger.Info("Discord bot connected successfully")
 
-	// Start the gateway watchdog so a dead websocket becomes a stale
-	// heartbeat file, which the Docker healthcheck turns into a restart.
+	// Start the gateway watchdog, which exits the process if the websocket
+	// dies for good so that Docker restarts it.
 	go s.gatewayWatchdog()
 
 	// Wait for interrupt signal
@@ -129,10 +126,17 @@ const (
 	// before it is treated as dead. Discord's gateway heartbeat interval is
 	// ~41s, so this allows roughly two missed ACKs.
 	ackGracePeriod = 120 * time.Second
+
+	// gatewayDeadline is how long the gateway may stay down before the process
+	// exits. Long enough for discordgo to reconnect by itself, and for restarts
+	// during a Discord outage to stay well under its 1000 logins a day.
+	gatewayDeadline = 5 * time.Minute
 )
 
-// gatewayWatchdog writes a heartbeat file only while the Discord gateway is
-// actually connected.
+// gatewayWatchdog writes a heartbeat file while the Discord gateway is actually
+// connected, and exits the process once it has been down for gatewayDeadline.
+// Exiting is what triggers the restart: Compose reports a container as unhealthy
+// but only restarts one that has stopped.
 //
 // This exists because discordgo's internal reconnect loop can wedge: reconnect()
 // is called synchronously from listen()/heartbeat(), and if a Close()/reconnect()
@@ -147,6 +151,7 @@ func (s *BotService) gatewayWatchdog() {
 	ticker := time.NewTicker(heartbeatInterval)
 	defer ticker.Stop()
 
+	lastHealthy := time.Now()
 	for {
 		select {
 		case <-s.ctx.Done():
@@ -154,7 +159,11 @@ func (s *BotService) gatewayWatchdog() {
 			return
 		case <-ticker.C:
 			if s.gatewayHealthy() {
+				lastHealthy = time.Now()
 				s.writeHeartbeat()
+			} else if down := time.Since(lastHealthy); down > gatewayDeadline {
+				s.logger.Error("Gateway watchdog: gateway is dead, exiting to be restarted", "down_for", down.Round(time.Second))
+				os.Exit(1)
 			}
 		}
 	}
@@ -206,6 +215,7 @@ func (s *BotService) registerHandlers() {
 
 	s.session.AddHandler(s.onReady)
 	s.session.AddHandler(s.onMessageCreate)
+	s.session.AddHandler(s.onMessageUpdate)
 	s.session.AddHandler(s.onInteractionCreate)
 
 	s.logger.Debug("REGISTER_HANDLERS: All handlers registered successfully")

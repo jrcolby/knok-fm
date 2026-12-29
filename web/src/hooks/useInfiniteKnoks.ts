@@ -5,6 +5,7 @@ import type { KnokDto } from "../api/types";
 
 interface UseInfiniteKnoksOptions {
   searchQuery?: string;
+  knockermixOnly?: boolean;
   enabled?: boolean;
 }
 
@@ -20,6 +21,7 @@ interface UseInfiniteKnoksResult {
 
 export function useInfiniteKnoks({
   searchQuery,
+  knockermixOnly = false,
   enabled = true,
 }: UseInfiniteKnoksOptions): UseInfiniteKnoksResult {
   const [isTyping, setIsTyping] = useState(false);
@@ -28,8 +30,8 @@ export function useInfiniteKnoks({
 
   // Infinite query for timeline knoks (global, all servers)
   const timelineQuery = useInfiniteQuery({
-    queryKey: ["infinite-knoks"], // No serverId - global timeline
-    queryFn: ({ pageParam }) => apiClient.getKnoks(pageParam, 25), // Global endpoint
+    queryKey: ["knoks", "timeline", { knockermixOnly }], // No serverId - global timeline
+    queryFn: ({ pageParam }) => apiClient.getKnoks(pageParam, 25, knockermixOnly), // Global endpoint
     enabled: enabled && !isSearchMode,
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (lastPage) => {
@@ -42,8 +44,9 @@ export function useInfiniteKnoks({
 
   // Infinite query for search results (global, not server-specific)
   const searchQuery_infinite = useInfiniteQuery({
-    queryKey: ["infinite-search", searchQuery],
-    queryFn: ({ pageParam }) => apiClient.searchKnoks(searchQuery!, pageParam),
+    queryKey: ["knoks", "search", searchQuery, { knockermixOnly }],
+    queryFn: ({ pageParam }) =>
+      apiClient.searchKnoks(searchQuery!, pageParam, knockermixOnly),
     enabled: false, // Manual control with debouncing
     // don't refetch on window focus for ephemeral manual searches
     refetchOnWindowFocus: false,
@@ -76,7 +79,7 @@ export function useInfiniteKnoks({
     return () => clearTimeout(timeoutId);
     // intentionally omit the query result object from deps
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [searchQuery, enabled]);
+  }, [searchQuery, enabled, knockermixOnly]);
 
   // Choose the appropriate query based on mode
   const activeQuery = isSearchMode ? searchQuery_infinite : timelineQuery;

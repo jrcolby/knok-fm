@@ -1,13 +1,19 @@
 package handlers
 
 import (
+	"database/sql"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
 	"knock-fm/internal/domain"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 )
@@ -17,9 +23,8 @@ const (
 )
 
 type KnoksHandler struct {
-	logger    *slog.Logger
-	knokRepo  domain.KnokRepository
-	queueRepo domain.QueueRepository
+	logger   *slog.Logger
+	knokRepo domain.KnokRepository
 }
 
 // KnoksResponse represents the paginated response for knoks
@@ -35,13 +40,37 @@ type KnokDto struct {
 	ID       string                 `json:"id"`
 	URL      string                 `json:"url"`
 	Metadata map[string]interface{} `json:"metadata"`
+
+	IsKnockermix bool `json:"is_knockermix"`
 }
 
-func NewKnoksHandler(logger *slog.Logger, knokRepo domain.KnokRepository, queueRepo domain.QueueRepository) *KnoksHandler {
+func newKnokDto(knok *domain.Knok) *KnokDto {
+	// Title is nil while extraction is still processing
+	title := "Processing..."
+	if knok.Title != nil {
+		title = *knok.Title
+	}
+
+	return &KnokDto{
+		Title:        title,
+		PostedAt:     knok.PostedAt,
+		ID:           knok.ID.String(),
+		URL:          knok.URL,
+		Metadata:     knok.Metadata,
+		IsKnockermix: knok.IsKnockermix,
+	}
+}
+
+// knockermixOnly reports whether the request asked for crew mixes only
+func knockermixOnly(r *http.Request) bool {
+	only, _ := strconv.ParseBool(r.URL.Query().Get("knockermix"))
+	return only
+}
+
+func NewKnoksHandler(logger *slog.Logger, knokRepo domain.KnokRepository) *KnoksHandler {
 	return &KnoksHandler{
-		logger:    logger,
-		knokRepo:  knokRepo,
-		queueRepo: queueRepo,
+		logger:   logger,
+		knokRepo: knokRepo,
 	}
 }
 
@@ -68,19 +97,7 @@ func (h *KnoksHandler) buildKnokResponse(knoks []*domain.Knok, requestedLimit in
 
 	knokDtos := make([]*KnokDto, 0, len(knoks))
 	for _, knok := range knoks {
-		// Handle nil title gracefully (happens when extraction is still processing)
-		title := "Processing..."
-		if knok.Title != nil {
-			title = *knok.Title
-		}
-
-		knokDtos = append(knokDtos, &KnokDto{
-			Title:    title,
-			PostedAt: knok.PostedAt,
-			ID:       knok.ID.String(),
-			URL:      knok.URL,
-			Metadata: knok.Metadata,
-		})
+		knokDtos = append(knokDtos, newKnokDto(knok))
 	}
 
 	response := &KnoksResponse{
@@ -107,27 +124,26 @@ func (h *KnoksHandler) writeJSONResponse(w http.ResponseWriter, data interface{}
 	}
 }
 
+// writeJSONError writes an error the frontend can show to the user
+func (h *KnoksHandler) writeJSONError(w http.ResponseWriter, status int, message string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(map[string]string{"message": message})
+}
+
 func (h *KnoksHandler) GetRandomKnok(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	knok, err := h.knokRepo.GetRandom(ctx)
+	knok, err := h.knokRepo.GetRandom(ctx, knockermixOnly(r))
+	if errors.Is(err, sql.ErrNoRows) {
+		http.Error(w, "No knoks found", http.StatusNotFound)
+		return
+	}
 	if err != nil {
 		h.logger.Error("Failed to retrieve knok", "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
-	// Handle nil title gracefully (should not happen with completed knoks)
-	title := "Processing..."
-	if knok.Title != nil {
-		title = *knok.Title
-	}
-
-	response := &KnokDto{
-		Title:    title,
-		PostedAt: knok.PostedAt,
-		ID:       knok.ID.String(),
-		URL:      knok.URL,
-		Metadata: knok.Metadata,
-	}
+	response := newKnokDto(knok)
 	h.logger.Info("Retrieved random knok", "title", response.Title)
 	h.writeJSONResponse(w, response)
 
@@ -167,7 +183,7 @@ func (h *KnoksHandler) SearchKnoks(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Request one more item than the limit to determine if there are more results
-	knoks, err := h.knokRepo.Search(ctx, query, cursor, limit+1)
+	knoks, err := h.knokRepo.Search(ctx, query, knockermixOnly(r), cursor, limit+1)
 	if err != nil {
 		h.logger.Error("Failed to retrieve knoks", "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
@@ -202,7 +218,7 @@ func (h *KnoksHandler) GetKnoks(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Request one more item than the limit to determine if there are more results
-	knoks, err := h.knokRepo.GetRecent(ctx, cursor, limit+1)
+	knoks, err := h.knokRepo.GetRecent(ctx, knockermixOnly(r), cursor, limit+1)
 	if err != nil {
 		h.logger.Error("Failed to retrieve knoks (global)", "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
@@ -320,9 +336,50 @@ func (h *KnoksHandler) DeleteKnok(w http.ResponseWriter, r *http.Request) {
 }
 
 // UpdateKnokRequest represents the request body for updating a knok
+// Omitted fields are left alone. An empty description or image clears the
+// field and lets the next metadata refresh fill it in again.
 type UpdateKnokRequest struct {
-	Title       *string `json:"title,omitempty"`
-	Description *string `json:"description,omitempty"`
+	Title        *string `json:"title,omitempty"`
+	Description  *string `json:"description,omitempty"`
+	Image        *string `json:"image,omitempty"`
+	IsKnockermix *bool   `json:"is_knockermix,omitempty"`
+}
+
+const (
+	maxTitleLength       = 500 // knoks.title is VARCHAR(500)
+	maxDescriptionLength = 5000
+	maxImageURLLength    = 2048
+	maxAdminBodyBytes    = 64 << 10
+)
+
+// normalize trims the request's text fields and validates them
+func (req *UpdateKnokRequest) normalize() error {
+	for _, field := range []*string{req.Title, req.Description, req.Image} {
+		if field != nil {
+			*field = strings.TrimSpace(*field)
+		}
+	}
+	if req.Title != nil {
+		if *req.Title == "" {
+			return errors.New("title cannot be empty")
+		}
+		if utf8.RuneCountInString(*req.Title) > maxTitleLength {
+			return fmt.Errorf("title too long (max %d characters)", maxTitleLength)
+		}
+	}
+	if req.Description != nil && utf8.RuneCountInString(*req.Description) > maxDescriptionLength {
+		return fmt.Errorf("description too long (max %d characters)", maxDescriptionLength)
+	}
+	if req.Image != nil && *req.Image != "" {
+		if len(*req.Image) > maxImageURLLength {
+			return errors.New("thumbnail URL too long")
+		}
+		parsed, err := url.Parse(*req.Image)
+		if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+			return errors.New("thumbnail must be an http(s) URL")
+		}
+	}
+	return nil
 }
 
 // UpdateKnok handles PATCH /api/knoks/:id
@@ -346,9 +403,13 @@ func (h *KnoksHandler) UpdateKnok(w http.ResponseWriter, r *http.Request) {
 
 	// Parse request body
 	var req UpdateKnokRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxAdminBodyBytes)).Decode(&req); err != nil {
 		h.logger.Warn("Invalid request body", "error", err)
 		http.Error(w, "Invalid request body", http.StatusBadRequest)
+		return
+	}
+	if err := req.normalize(); err != nil {
+		h.writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -360,49 +421,49 @@ func (h *KnoksHandler) UpdateKnok(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Update fields if provided
-	updated := false
+	// Hand-edited fields are pinned so a metadata refresh won't overwrite them
+	contentChanged := false
 	if req.Title != nil {
 		knok.Title = req.Title
-		updated = true
+		knok.SetManualField("title", true)
+		contentChanged = true
 	}
-
 	if req.Description != nil {
-		// Update description in metadata
-		if knok.Metadata == nil {
-			knok.Metadata = make(map[string]interface{})
-		}
+		knok.SetManualField("description", *req.Description != "")
 		knok.Metadata["description"] = *req.Description
-		updated = true
+		contentChanged = true
+	}
+	if req.Image != nil {
+		knok.SetManualField("image", *req.Image != "")
+		knok.Metadata["image"] = *req.Image
+		contentChanged = true
 	}
 
-	if !updated {
-		http.Error(w, "No fields to update", http.StatusBadRequest)
+	if !contentChanged && req.IsKnockermix == nil {
+		h.writeJSONError(w, http.StatusBadRequest, "No fields to update")
 		return
 	}
 
-	// Update the knok
-	if err := h.knokRepo.Update(ctx, knok); err != nil {
-		h.logger.Error("Failed to update knok", "error", err, "knok_id", knokID)
-		http.Error(w, "Internal server error", http.StatusInternalServerError)
-		return
+	if contentChanged {
+		if err := h.knokRepo.Update(ctx, knok); err != nil {
+			h.logger.Error("Failed to update knok", "error", err, "knok_id", knokID)
+			http.Error(w, "Internal server error", http.StatusInternalServerError)
+			return
+		}
+	}
+
+	if req.IsKnockermix != nil {
+		if err := h.knokRepo.SetKnockermix(ctx, knokID, *req.IsKnockermix); err != nil {
+			h.logger.Error("Failed to set knockermix flag", "error", err, "knok_id", knokID)
+			http.Error(w, "Internal server error", http.StatusInternalServerError)
+			return
+		}
+		knok.IsKnockermix = *req.IsKnockermix
 	}
 
 	h.logger.Info("Knok updated successfully", "knok_id", knokID, "title", knok.Title)
 
-	// Return updated knok
-	title := "Processing..."
-	if knok.Title != nil {
-		title = *knok.Title
-	}
-
-	response := &KnokDto{
-		Title:    title,
-		PostedAt: knok.PostedAt,
-		ID:       knok.ID.String(),
-		URL:      knok.URL,
-		Metadata: knok.Metadata,
-	}
+	response := newKnokDto(knok)
 
 	h.writeJSONResponse(w, response)
 }
@@ -434,7 +495,7 @@ func (h *KnoksHandler) RefreshKnok(w http.ResponseWriter, r *http.Request) {
 	// Parse request body (optional URL — empty body is valid)
 	var req RefreshKnokRequest
 	if r.Body != nil {
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && err.Error() != "EOF" {
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxAdminBodyBytes)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
 			h.logger.Warn("Invalid request body", "error", err)
 			http.Error(w, "Invalid request body", http.StatusBadRequest)
 			return
@@ -450,66 +511,28 @@ func (h *KnoksHandler) RefreshKnok(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Update URL if new one provided
-	urlToUse := knok.URL
-	if req.URL != nil && *req.URL != "" {
-		urlToUse = *req.URL
-		knok.URL = urlToUse
-		h.logger.Info("Updating knok URL", "knok_id", knokID, "old_url", knok.URL, "new_url", urlToUse)
-	} else {
-		h.logger.Info("Refreshing knok with existing URL", "knok_id", knokID, "url", urlToUse)
+	if req.URL != nil && *req.URL != "" && *req.URL != knok.URL {
+		h.logger.Info("Updating knok URL", "knok_id", knokID, "old_url", knok.URL, "new_url", *req.URL)
+		knok.URL = *req.URL
+		if err := h.knokRepo.Update(ctx, knok); err != nil {
+			h.logger.Error("Failed to update knok", "error", err, "knok_id", knokID)
+			http.Error(w, "Internal server error", http.StatusInternalServerError)
+			return
+		}
 	}
 
-	// Set extraction status to pending
-	knok.ExtractionStatus = domain.ExtractionStatusPending
-
-	// Update the knok in database
-	if err := h.knokRepo.Update(ctx, knok); err != nil {
-		h.logger.Error("Failed to update knok", "error", err, "knok_id", knokID)
-		http.Error(w, "Internal server error", http.StatusInternalServerError)
-		return
-	}
-
-	// Queue metadata extraction job
-	jobPayload := map[string]interface{}{
-		"knok_id":  knokID.String(),
-		"url":      urlToUse,
-		"platform": knok.Platform,
-	}
-
-	if err := h.queueRepo.Enqueue(ctx, domain.JobTypeExtractMetadata, jobPayload); err != nil {
-		h.logger.Error("Failed to queue metadata extraction job",
-			"error", err,
-			"knok_id", knokID,
-			"url", urlToUse,
-		)
-
-		// Rollback extraction status to failed
-		knok.ExtractionStatus = domain.ExtractionStatusFailed
-		h.knokRepo.Update(ctx, knok)
-
-		http.Error(w, "Failed to queue metadata extraction job", http.StatusInternalServerError)
+	if err := h.knokRepo.QueueExtraction(ctx, knokID); err != nil {
+		h.logger.Error("Failed to queue metadata extraction", "error", err, "knok_id", knokID)
+		http.Error(w, "Failed to queue metadata extraction", http.StatusInternalServerError)
 		return
 	}
 
 	h.logger.Info("Knok refresh initiated successfully",
 		"knok_id", knokID,
-		"url", urlToUse,
-		"status", knok.ExtractionStatus,
+		"url", knok.URL,
 	)
 
-	// Return updated knok
-	title := "Processing..."
-	if knok.Title != nil {
-		title = *knok.Title
-	}
-
-	response := &KnokDto{
-		Title:    title,
-		PostedAt: knok.PostedAt,
-		ID:       knok.ID.String(),
-		URL:      knok.URL,
-		Metadata: knok.Metadata,
-	}
+	response := newKnokDto(knok)
 
 	h.writeJSONResponse(w, response)
 }

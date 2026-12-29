@@ -1,0 +1,4 @@
+# Build scripts these packages need; pnpm refuses to install without a decision
+allowBuilds:
+  '@tailwindcss/oxide': true
+  esbuild: true

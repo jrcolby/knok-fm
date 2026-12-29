@@ -186,7 +186,26 @@ func (s *BotService) onMessageCreate(session *discordgo.Session, message *discor
 	}
 }
 
-// processDetectedURL creates knok records and queues metadata extraction jobs
+// onMessageUpdate tags knoks when #knockermix is added by editing the original
+// message. Removing the hashtag does not untag; that is done from the janitor view.
+func (s *BotService) onMessageUpdate(_ *discordgo.Session, message *discordgo.MessageUpdate) {
+	if s.knokRepo == nil || !domain.HasKnockermixTag(message.Content) {
+		return
+	}
+
+	// Only messages that already produced knoks match, so the guild and channel
+	// restrictions applied in onMessageCreate carry over.
+	tagged, err := s.knokRepo.MarkKnockermixByMessage(context.Background(), message.ID)
+	if err != nil {
+		s.logger.Error("Failed to tag knoks from edited message", "error", err, "message_id", message.ID)
+		return
+	}
+	if tagged > 0 {
+		s.logger.Info("Tagged knoks as knockermix from edited message", "message_id", message.ID, "count", tagged)
+	}
+}
+
+// processDetectedURL creates a knok, which queues it for metadata extraction
 func (s *BotService) processDetectedURL(message *discordgo.MessageCreate, urlInfo urldetector.URLInfo) error {
 	ctx := context.Background()
 
@@ -244,52 +263,35 @@ func (s *BotService) processDetectedURL(message *discordgo.MessageCreate, urlInf
 	var knokID uuid.UUID
 	var existingKnok *domain.Knok
 
-	// Check for existing knok by Discord message ID
+	// Look for a knok with the same canonical URL in this server. (Matching on
+	// message ID instead would conflate multiple links in one message.)
 	if s.knokRepo != nil {
-		existingKnok, err := s.knokRepo.GetByDiscordMessage(ctx, message.ID)
-		if err == nil && existingKnok != nil {
-			// Use existing knok ID
-			knokID = existingKnok.ID
-			s.logger.Debug("Found existing knok by Discord message",
-				"existing_knok_id", existingKnok.ID,
-				"extraction_status", existingKnok.ExtractionStatus,
-			)
-		}
-	}
-
-	// Check for existing knok with same canonical URL in this server
-	if existingKnok == nil && s.knokRepo != nil {
-		existingKnok, err := s.knokRepo.GetByCanonicalURL(ctx, message.GuildID, urlInfo.CanonicalURL)
-		if err == nil && existingKnok != nil {
-			// Use existing knok ID
-			knokID = existingKnok.ID
+		found, err := s.knokRepo.GetByCanonicalURL(ctx, message.GuildID, urlInfo.CanonicalURL)
+		if err == nil && found != nil {
+			existingKnok = found
+			knokID = found.ID
 			s.logger.Debug("Found existing knok by canonical URL",
 				"knok_id", knokID,
 				"canonical_url", urlInfo.CanonicalURL,
-				"extraction_status", existingKnok.ExtractionStatus,
+				"extraction_status", found.ExtractionStatus,
 			)
 		}
 	}
 
-	// Generate new knok ID only if we don't have an existing one
-	if knokID == uuid.Nil {
-		knokID = uuid.New()
-		s.logger.Debug("Generated new knok ID",
-			"knok_id", knokID,
-		)
+	isKnockermix := domain.HasKnockermixTag(message.Content)
+
+	// Reposting a known link with the hashtag tags the original
+	if existingKnok != nil && isKnockermix && !existingKnok.IsKnockermix {
+		if err := s.knokRepo.SetKnockermix(ctx, knokID, true); err != nil {
+			s.logger.Error("Failed to tag existing knok as knockermix", "error", err, "knok_id", knokID)
+		}
 	}
 
-	// Queue metadata extraction job
-	jobPayload := map[string]interface{}{
-		"knok_id":            knokID.String(),
-		"url":                urlInfo.URL,
-		"platform":           urlInfo.Platform,
-		"discord_message_id": message.ID,
-		"discord_channel_id": message.ChannelID,
-		"discord_guild_id":   message.GuildID,
-		"discord_user_id":    message.Author.ID,
-		"message_content":    message.Content,
+	if existingKnok != nil {
+		// Already extracted or still in the queue, so there is nothing to add
+		return nil
 	}
+	knokID = uuid.New()
 
 	// Ensure server exists in database before creating knok
 	if s.serverRepo != nil {
@@ -311,137 +313,35 @@ func (s *BotService) processDetectedURL(message *discordgo.MessageCreate, urlInf
 		}
 	}
 
-	// Only create new knok record if we don't have an existing one
-	if existingKnok == nil && s.knokRepo != nil {
-		// Create Knok record with basic info
-		now := time.Now()
-		knok := &domain.Knok{
-			ID:               knokID,
-			ServerID:         message.GuildID,
-			URL:              urlInfo.URL,
-			CanonicalURL:     urlInfo.CanonicalURL,
-			Platform:         urlInfo.Platform,
-			DiscordMessageID: message.ID,
-			DiscordChannelID: message.ChannelID,
-			MessageContent:   &message.Content,
-			ExtractionStatus: domain.ExtractionStatusPending,
-			PostedAt:         now,
-			CreatedAt:        now,
-		}
-
-		// Store knok in database
-		if err := s.knokRepo.Create(ctx, knok); err != nil {
-			s.logger.Debug("Knok creation failed, checking if it already exists",
-				"knok_id", knokID,
-				"error", err,
-			)
-			
-			// Check if knok already exists (possible race condition)
-			if existingCheck, checkErr := s.knokRepo.GetByID(ctx, knokID); checkErr != nil {
-				s.logger.Error("Failed to create knok and failed to verify existence",
-					"knok_id", knokID,
-					"create_error", err,
-					"check_error", checkErr,
-				)
-				return fmt.Errorf("failed to create knok: %w", err)
-			} else if existingCheck != nil {
-				s.logger.Debug("Knok already exists, continuing with job queue",
-					"knok_id", knokID,
-				)
-			} else {
-				s.logger.Error("Knok creation failed and knok doesn't exist",
-					"knok_id", knokID,
-					"error", err,
-				)
-				return fmt.Errorf("failed to create knok: %w", err)
-			}
-		} else {
-			s.logger.Info("Knok record created",
-				"knok_id", knokID,
-				"url", urlInfo.URL,
-				"platform", urlInfo.Platform,
-			)
-		}
-	} else if existingKnok != nil {
-		s.logger.Debug("Using existing knok record",
-			"knok_id", knokID,
-		)
-	} else {
-		s.logger.Debug("Knok repository not available, skipping database storage",
-			"knok_id", knokID,
-		)
-	}
-
-	// Decide whether to queue metadata extraction job based on existing knok status
-	shouldQueueJob := true
-	if existingKnok != nil {
-		switch existingKnok.ExtractionStatus {
-		case domain.ExtractionStatusComplete:
-			// Metadata already extracted successfully, no need to re-process
-			shouldQueueJob = false
-			s.logger.Info("Knok already has complete metadata, skipping job queue",
-				"knok_id", knokID,
-				"url", urlInfo.URL,
-				"title", func() string {
-					if existingKnok.Title != nil {
-						return *existingKnok.Title
-					}
-					return "N/A"
-				}(),
-			)
-		case domain.ExtractionStatusProcessing:
-			// Already being processed, don't queue duplicate job
-			shouldQueueJob = false
-			s.logger.Info("Knok is currently being processed, skipping job queue",
-				"knok_id", knokID,
-				"url", urlInfo.URL,
-			)
-		case domain.ExtractionStatusPending, domain.ExtractionStatusFailed:
-			// Should re-process pending or failed extractions
-			shouldQueueJob = true
-			s.logger.Info("Knok needs metadata extraction, queuing job",
-				"knok_id", knokID,
-				"url", urlInfo.URL,
-				"current_status", existingKnok.ExtractionStatus,
-			)
-		}
-	}
-
-	if !shouldQueueJob {
-		s.logger.Debug("Skipping job queue for existing knok",
-			"knok_id", knokID,
-			"extraction_status", existingKnok.ExtractionStatus,
-		)
+	if s.knokRepo == nil {
 		return nil
 	}
 
-	// Queue the metadata extraction job
-	if err := s.queueRepo.Enqueue(ctx, domain.JobTypeExtractMetadata, jobPayload); err != nil {
-		s.logger.Error("Failed to queue metadata extraction job",
-			"error", err,
-			"knok_id", knokID,
-			"url", urlInfo.URL,
-		)
-
-		// Update knok status to failed if we can't queue the job (only if knokRepo available)
-		if s.knokRepo != nil {
-			s.knokRepo.UpdateExtractionStatus(ctx, knokID, domain.ExtractionStatusFailed)
-		}
-
-		return fmt.Errorf("failed to queue metadata extraction job: %w", err)
+	// Creating the knok as pending also queues it for metadata extraction
+	now := time.Now()
+	knok := &domain.Knok{
+		ID:               knokID,
+		ServerID:         message.GuildID,
+		URL:              urlInfo.URL,
+		CanonicalURL:     urlInfo.CanonicalURL,
+		Platform:         urlInfo.Platform,
+		DiscordMessageID: message.ID,
+		DiscordChannelID: message.ChannelID,
+		MessageContent:   &message.Content,
+		IsKnockermix:     isKnockermix,
+		ExtractionStatus: domain.ExtractionStatusPending,
+		PostedAt:         now,
+		CreatedAt:        now,
+	}
+	if err := s.knokRepo.Create(ctx, knok); err != nil {
+		return fmt.Errorf("failed to create knok: %w", err)
 	}
 
-	s.logger.Info("Metadata extraction job queued successfully",
-		"knok_id", knokID,
-		"url", urlInfo.URL,
-		"platform", urlInfo.Platform,
-		"stored_in_db", s.knokRepo != nil,
-	)
-
-	s.logger.Info("🔍 PROCESS_EXIT: processDetectedURL completed",
+	s.logger.Info("🔍 PROCESS_EXIT: knok created and queued for metadata extraction",
 		"process_id", processID,
 		"knok_id", knokID,
 		"url", urlInfo.URL,
+		"platform", urlInfo.Platform,
 	)
 
 	return nil

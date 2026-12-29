@@ -1,0 +1,6 @@
+# Keep secrets and local artifacts out of build layers.
+# web/.env is deliberately not ignored: the web build reads VITE_API_BASE_URL from it.
+.git
+/.env*
+web/node_modules
+web/dist

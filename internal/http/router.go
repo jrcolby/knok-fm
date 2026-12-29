@@ -31,7 +31,6 @@ func NewRouter(
 	logger *slog.Logger,
 	serverRepo domain.ServerRepository,
 	knokRepo domain.KnokRepository,
-	queueRepo domain.QueueRepository,
 	platformRepo handlers.PlatformRepository,
 	platformLoader PlatformLoader,
 ) *Router {
@@ -43,7 +42,7 @@ func NewRouter(
 		healthHandler:        handlers.NewHealthHandler(logger),
 		statsHandler:         handlers.NewStatsHandler(logger),
 		serversHandler:       handlers.NewServersHandler(logger, serverRepo),
-		knoksHandler:         handlers.NewKnoksHandler(logger, knokRepo, queueRepo),
+		knoksHandler:         handlers.NewKnoksHandler(logger, knokRepo),
 		adminPlatformHandler: handlers.NewAdminPlatformHandler(platformRepo, platformLoader, logger),
 		adminAuth:            middleware.NewAdminAuth(logger),
 	}
@@ -53,12 +52,12 @@ func (r *Router) SetupRoutes() http.Handler {
 	// Health check
 	r.mux.HandleFunc("GET /health", r.healthHandler.HandleHealth)
 
-	// API v1 routes - Server management
-	r.mux.HandleFunc("GET /api/v1/servers", r.serversHandler.GetServers)
-	r.mux.HandleFunc("POST /api/v1/servers", r.serversHandler.CreateServer)
-	r.mux.HandleFunc("GET /api/v1/servers/{id}", r.serversHandler.GetServerByID)
-	r.mux.HandleFunc("PUT /api/v1/servers/{id}", r.serversHandler.UpdateServer)
-	r.mux.HandleFunc("DELETE /api/v1/servers/{id}", r.serversHandler.DeleteServer)
+	// API v1 routes - Server management (exposes guild settings, so admin only)
+	r.mux.Handle("GET /api/v1/servers", r.adminAuth.Middleware(http.HandlerFunc(r.serversHandler.GetServers)))
+	r.mux.Handle("POST /api/v1/servers", r.adminAuth.Middleware(http.HandlerFunc(r.serversHandler.CreateServer)))
+	r.mux.Handle("GET /api/v1/servers/{id}", r.adminAuth.Middleware(http.HandlerFunc(r.serversHandler.GetServerByID)))
+	r.mux.Handle("PUT /api/v1/servers/{id}", r.adminAuth.Middleware(http.HandlerFunc(r.serversHandler.UpdateServer)))
+	r.mux.Handle("DELETE /api/v1/servers/{id}", r.adminAuth.Middleware(http.HandlerFunc(r.serversHandler.DeleteServer)))
 
 	// API v1 routes - Stats
 	r.mux.HandleFunc("GET /api/v1/stats", r.statsHandler.HandleStats)

@@ -10,7 +10,6 @@ import (
 type Config struct {
 	Port         string
 	DatabaseURL  string
-	RedisURL     string
 	DiscordToken string
 	LogLevel     string
 	StaticDir    string
@@ -40,9 +39,8 @@ func Load() *Config {
 		DiscordAllowedChannels: parseCommaSeparated(getEnvWithDefault("DISCORD_ALLOWED_CHANNELS", "")),
 	}
 
-	// Required environment variables (for database/redis services)
+	// Required environment variables 
 	config.DatabaseURL = mustGetEnv("DATABASE_URL")
-	config.RedisURL = mustGetEnv("REDIS_URL")
 
 	// Optional Discord token (only required for bot service)
 	config.DiscordToken = getEnvWithDefault("DISCORD_TOKEN", "")
@@ -95,7 +93,7 @@ func (c *Config) ValidateForBot() error {
 
 // ValidateForWorker ensures all required fields for worker service are present
 func (c *Config) ValidateForWorker() error {
-	// Worker only needs database and Redis, no Discord token required
+	// Worker only needs the database, no Discord token required
 	return nil
 }
 

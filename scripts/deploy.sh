@@ -23,7 +23,7 @@ echo "🏗️  Building Docker images..."
 docker compose -f docker-compose.prod.yml build --no-cache
 
 echo "🛑 Stopping existing services..."
-docker compose -f docker-compose.prod.yml down
+docker compose -f docker-compose.prod.yml down --remove-orphans
 
 echo "🚀 Starting services..."
 docker compose -f docker-compose.prod.yml up -d

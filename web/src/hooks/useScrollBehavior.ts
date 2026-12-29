@@ -1,6 +1,10 @@
 import { useEffect } from "react";
 
-export function useScrollBehavior(searchQuery: string, randomTrigger: string | null) {
+export function useScrollBehavior(
+  searchQuery: string,
+  randomTrigger: string | null,
+  knockermixOnly: boolean
+) {
   // Effect to scroll to top when random trigger changes
   useEffect(() => {
     if (randomTrigger) {
@@ -14,4 +18,9 @@ export function useScrollBehavior(searchQuery: string, randomTrigger: string | n
       window.scrollTo({ top: 0, behavior: 'smooth' });
     }
   }, [searchQuery]);
+
+  // Toggling the filter swaps the whole list, so start again from the top
+  useEffect(() => {
+    window.scrollTo({ top: 0 });
+  }, [knockermixOnly]);
 }

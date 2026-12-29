@@ -7,7 +7,6 @@ import (
 	"knock-fm/internal/config"
 	"knock-fm/internal/pkg/logger"
 	"knock-fm/internal/repository/postgres"
-	"knock-fm/internal/repository/redis"
 	"knock-fm/internal/service/bot"
 	"knock-fm/internal/service/platforms"
 	"os"
@@ -52,22 +51,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Connect to Redis
-	redisClient, err := redis.NewClient(cfg.RedisURL, log)
-	if err != nil {
-		log.Error("Failed to connect to Redis", "error", err)
-		os.Exit(1)
-	}
-	defer redisClient.Close()
-
-	// Test Redis connection
-	if err := redis.HealthCheck(context.Background(), redisClient); err != nil {
-		log.Error("Failed to ping Redis", "error", err)
-		os.Exit(1)
-	}
-
 	// Create repositories
-	queueRepo := redis.NewQueueRepository(redisClient, log)
 	knokRepo := postgres.NewKnokRepository(db, log)
 	serverRepo := postgres.NewServerRepository(db, log)
 	platformRepo := postgres.NewPlatformRepository(db, log)
@@ -84,7 +68,7 @@ func main() {
 	)
 
 	// Create bot service
-	botService, err := bot.New(cfg, log, queueRepo, knokRepo, serverRepo, platformLoader)
+	botService, err := bot.New(cfg, log, knokRepo, serverRepo, platformLoader)
 	if err != nil {
 		log.Error("Failed to create bot service", "error", err)
 		os.Exit(1)

@@ -7,6 +7,7 @@ export interface KnokDto {
   url: string;
   posted_at: string;
   metadata: KnokMetaData;
+  is_knockermix: boolean;
 }
 
 export interface KnokMetaData {
@@ -26,6 +27,14 @@ export interface KnoksResponse {
 export interface DeleteKnokResponse {
   message: string;
   knok: KnokDto;
+}
+
+// Omitted fields are left unchanged
+export interface UpdateKnokRequest {
+  title?: string;
+  description?: string;
+  image?: string;
+  is_knockermix?: boolean;
 }
 
 export interface RefreshKnokRequest {

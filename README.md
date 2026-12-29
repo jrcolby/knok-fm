@@ -17,9 +17,8 @@ A Discord music bot built with Go that automatically detects and tracks music UR
 
 ### Prerequisites
 
-- Go 1.23+
+- Go 1.26+
 - PostgreSQL
-- Redis
 - Discord Bot Token
 
 ### Setup
@@ -38,7 +37,7 @@ A Discord music bot built with Go that automatically detects and tracks music UR
    cd web && npm install
    ```
 
-3. **Start development services** (PostgreSQL and Redis)
+3. **Start development services** (PostgreSQL)
 
    ```bash
    make dev-services
@@ -67,7 +66,6 @@ See `.env.example` for all available configuration options.
 **Required:**
 
 - `DATABASE_URL` - PostgreSQL connection string
-- `REDIS_URL` - Redis connection string
 - `DISCORD_TOKEN` - Your Discord bot token
 
 **Optional:**
@@ -133,8 +131,8 @@ WHERE id = 'YOUR_SERVER_ID';
 
 Knok FM uses a microservices architecture with three main components:
 
-- **Bot Service** (`cmd/bot`) - Discord bot that detects URLs and queues jobs
-- **Worker Service** (`cmd/worker`) - Background workers for metadata extraction
+- **Bot Service** (`cmd/bot`) - Discord bot that detects URLs and stores them as pending knoks
+- **Worker Service** (`cmd/worker`) - Claims pending knoks and extracts their metadata
 - **API Service** (`cmd/api`) - HTTP REST API for frontend integration
 - **Web Frontend** (`web/`) - React dashboard for browsing shared music
 
@@ -144,7 +142,7 @@ See [`CLAUDE.md`](CLAUDE.md) for detailed technical documentation.
 
 **Make commands:**
 
-- `make dev-services` - Start PostgreSQL and Redis
+- `make dev-services` - Start PostgreSQL
 - `make dev-bot` - Run Discord bot
 - `make dev-worker` - Run background worker
 - `make dev-api` - Run API server
@@ -155,8 +153,7 @@ See [`CLAUDE.md`](CLAUDE.md) for detailed technical documentation.
 **Project uses:**
 
 - Podman for containerization (can substitute Docker)
-- PostgreSQL for data storage
-- Redis for job queues
+- PostgreSQL for data storage and the job queue
 - Discord.js for bot functionality
 
 Unknown platforms can be handled permissively (accept all) or strictly (reject).

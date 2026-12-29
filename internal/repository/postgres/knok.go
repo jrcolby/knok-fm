@@ -15,12 +15,18 @@ import (
 	"github.com/google/uuid"
 )
 
-const knokSelectFields = `
-	SELECT id, server_id, url, canonical_url, platform, title,
+const knokColumns = `id, server_id, url, canonical_url, platform, title,
 		   discord_message_id, discord_channel_id,
 		   message_content, metadata, extraction_status, posted_at,
-		   created_at, updated_at
+		   created_at, updated_at, is_knockermix, attempts`
+
+const knokSelectFields = `
+	SELECT ` + knokColumns + `
 	FROM knoks`
+
+// visible matches knoks fit to show: extracted at least once. Checking the title
+// too keeps a knok on the site while a refresh of it is queued or retrying.
+const visible = `(extraction_status = 'complete' OR title IS NOT NULL)`
 
 // KnokRepository implements the domain.KnokRepository interface using PostgreSQL
 type KnokRepository struct {
@@ -92,6 +98,8 @@ func (r *KnokRepository) scanKnokRow(scanner interface{ Scan(...interface{}) err
 		&knok.PostedAt,
 		&knok.CreatedAt,
 		&updatedAt,
+		&knok.IsKnockermix,
+		&knok.Attempts,
 	)
 	if err != nil {
 		return nil, err
@@ -135,11 +143,11 @@ func (r *KnokRepository) processMetadata(knok *domain.Knok, metadataBytes []byte
 }
 
 // Uses Postgres random query ability to get a random knok row
-func (r *KnokRepository) GetRandom(ctx context.Context) (*domain.Knok, error) {
+func (r *KnokRepository) GetRandom(ctx context.Context, knockermixOnly bool) (*domain.Knok, error) {
 	// First get total completed knoks count
 	var count int
-	countQuery := "SELECT COUNT(*) FROM knoks WHERE extraction_status = 'complete'"
-	err := r.db.QueryRowContext(ctx, countQuery).Scan(&count)
+	countQuery := "SELECT COUNT(*) FROM knoks WHERE " + visible + " AND (NOT $1::boolean OR is_knockermix)"
+	err := r.db.QueryRowContext(ctx, countQuery, knockermixOnly).Scan(&count)
 	if err != nil {
 		r.logger.Error("Failed to count knoks", "error", err)
 		return nil, fmt.Errorf("failed to count knoks: %w", err)
@@ -153,9 +161,9 @@ func (r *KnokRepository) GetRandom(ctx context.Context) (*domain.Knok, error) {
 	offset := rand.Intn(count)
 
 	query := knokSelectFields + `
-		WHERE extraction_status = 'complete'
-		OFFSET $1 LIMIT 1`
-	row := r.db.QueryRowContext(ctx, query, offset)
+		WHERE ` + visible + ` AND (NOT $1::boolean OR is_knockermix)
+		OFFSET $2 LIMIT 1`
+	row := r.db.QueryRowContext(ctx, query, knockermixOnly, offset)
 
 	knok, err := r.scanKnokRow(row)
 	if err != nil {
@@ -214,7 +222,7 @@ func (r *KnokRepository) GetByDiscordMessage(ctx context.Context, messageID stri
 }
 
 // Search performs full-text search on knoks within a server with cursor pagination
-func (r *KnokRepository) Search(ctx context.Context, searchQuery string, cursor *time.Time, limit int) ([]*domain.Knok, error) {
+func (r *KnokRepository) Search(ctx context.Context, searchQuery string, knockermixOnly bool, cursor *time.Time, limit int) ([]*domain.Knok, error) {
 	r.logger.Info("Search called", "query", searchQuery, "cursor", cursor, "limit", limit)
 
 	// Sanitize and prepare the search query for prefix matching
@@ -231,16 +239,16 @@ func (r *KnokRepository) Search(ctx context.Context, searchQuery string, cursor 
 
 	if cursor == nil {
 		query = knokSelectFields + `
-			WHERE search_vector @@ to_tsquery('english', $1)
-			ORDER BY posted_at DESC
-			LIMIT $2`
-		args = []interface{}{sanitizedQuery, limit}
-	} else {
-		query = knokSelectFields + `
-			WHERE search_vector @@ to_tsquery('english', $1) AND posted_at < $2
+			WHERE search_vector @@ to_tsquery('english', $1) AND (NOT $2::boolean OR is_knockermix)
 			ORDER BY posted_at DESC
 			LIMIT $3`
-		args = []interface{}{sanitizedQuery, *cursor, limit}
+		args = []interface{}{sanitizedQuery, knockermixOnly, limit}
+	} else {
+		query = knokSelectFields + `
+			WHERE search_vector @@ to_tsquery('english', $1) AND (NOT $2::boolean OR is_knockermix) AND posted_at < $3
+			ORDER BY posted_at DESC
+			LIMIT $4`
+		args = []interface{}{sanitizedQuery, knockermixOnly, *cursor, limit}
 	}
 
 	rows, err := r.db.QueryContext(ctx, query, args...)
@@ -276,9 +284,9 @@ func (r *KnokRepository) Create(ctx context.Context, knok *domain.Knok) error {
 			id, server_id, url, canonical_url, platform, title,
 			discord_message_id, discord_channel_id,
 			message_content, metadata, extraction_status, posted_at,
-			created_at, updated_at
+			created_at, updated_at, is_knockermix
 		) VALUES (
-			$1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14
+			$1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15
 		)`
 
 	// Handle nullable fields
@@ -330,6 +338,7 @@ func (r *KnokRepository) Create(ctx context.Context, knok *domain.Knok) error {
 		knok.PostedAt,
 		knok.CreatedAt,
 		updatedAt,
+		knok.IsKnockermix,
 	)
 
 	if err != nil {
@@ -434,6 +443,29 @@ func (r *KnokRepository) Update(ctx context.Context, knok *domain.Knok) error {
 	return nil
 }
 
+// SetKnockermix flags or unflags a knok as a crew mix
+func (r *KnokRepository) SetKnockermix(ctx context.Context, id uuid.UUID, isKnockermix bool) error {
+	_, err := r.db.ExecContext(ctx,
+		`UPDATE knoks SET is_knockermix = $2, updated_at = NOW() WHERE id = $1`,
+		id, isKnockermix)
+	if err != nil {
+		return fmt.Errorf("failed to set knockermix flag: %w", err)
+	}
+	return nil
+}
+
+// MarkKnockermixByMessage flags every knok from a Discord message as a crew mix
+func (r *KnokRepository) MarkKnockermixByMessage(ctx context.Context, messageID string) (int64, error) {
+	result, err := r.db.ExecContext(ctx,
+		`UPDATE knoks SET is_knockermix = TRUE, updated_at = NOW()
+		WHERE discord_message_id = $1 AND NOT is_knockermix`,
+		messageID)
+	if err != nil {
+		return 0, fmt.Errorf("failed to mark knockermix by message: %w", err)
+	}
+	return result.RowsAffected()
+}
+
 // Delete removes a knok by ID
 func (r *KnokRepository) Delete(ctx context.Context, id uuid.UUID) error {
 	query := `DELETE FROM knoks WHERE id = $1`
@@ -514,13 +546,13 @@ func (r *KnokRepository) GetRecentByServer(ctx context.Context, serverID string,
 
 	if cursor == nil {
 		query = knokSelectFields + `
-			WHERE server_id = $1 AND extraction_status = 'complete'
+			WHERE server_id = $1 AND ` + visible + `
 			ORDER BY posted_at DESC
 			LIMIT $2`
 		args = []interface{}{serverID, limit}
 	} else {
 		query = knokSelectFields + `
-			WHERE server_id = $1 AND posted_at < $2 AND extraction_status = 'complete'
+			WHERE server_id = $1 AND posted_at < $2 AND ` + visible + `
 			ORDER BY posted_at DESC
 			LIMIT $3`
 		args = []interface{}{serverID, *cursor, limit}
@@ -553,7 +585,7 @@ func (r *KnokRepository) GetRecentByServer(ctx context.Context, serverID string,
 }
 
 // GetRecent gets recent knoks across all servers (global timeline)
-func (r *KnokRepository) GetRecent(ctx context.Context, cursor *time.Time, limit int) ([]*domain.Knok, error) {
+func (r *KnokRepository) GetRecent(ctx context.Context, knockermixOnly bool, cursor *time.Time, limit int) ([]*domain.Knok, error) {
 	r.logger.Info("GetRecent called (global)", "cursor", cursor, "limit", limit)
 
 	var query string
@@ -561,16 +593,16 @@ func (r *KnokRepository) GetRecent(ctx context.Context, cursor *time.Time, limit
 
 	if cursor == nil {
 		query = knokSelectFields + `
-			WHERE extraction_status = 'complete'
-			ORDER BY posted_at DESC
-			LIMIT $1`
-		args = []interface{}{limit}
-	} else {
-		query = knokSelectFields + `
-			WHERE posted_at < $1 AND extraction_status = 'complete'
+			WHERE ` + visible + ` AND (NOT $1::boolean OR is_knockermix)
 			ORDER BY posted_at DESC
 			LIMIT $2`
-		args = []interface{}{*cursor, limit}
+		args = []interface{}{knockermixOnly, limit}
+	} else {
+		query = knokSelectFields + `
+			WHERE posted_at < $2 AND ` + visible + ` AND (NOT $1::boolean OR is_knockermix)
+			ORDER BY posted_at DESC
+			LIMIT $3`
+		args = []interface{}{knockermixOnly, *cursor, limit}
 	}
 
 	rows, err := r.db.QueryContext(ctx, query, args...)
@@ -611,39 +643,64 @@ func (r *KnokRepository) GetByPlatform(ctx context.Context, serverID, platform s
 	return nil, 0, nil
 }
 
-// UpdateExtractionStatus updates the metadata extraction status
-func (r *KnokRepository) UpdateExtractionStatus(ctx context.Context, id uuid.UUID, status string) error {
+// ClaimNextExtraction takes the next knok due for metadata extraction.
+// SKIP LOCKED lets several workers claim at once without getting the same row.
+func (r *KnokRepository) ClaimNextExtraction(ctx context.Context, lockFor time.Duration) (*domain.Knok, error) {
 	query := `
-		UPDATE knoks 
-		SET extraction_status = $1, updated_at = NOW()
-		WHERE id = $2`
-
-	result, err := r.db.ExecContext(ctx, query, status, id)
-	if err != nil {
-		r.logger.Error("Failed to update extraction status",
-			"error", err,
-			"knok_id", id,
-			"status", status,
+		UPDATE knoks SET
+			extraction_status = 'processing',
+			attempts = attempts + 1,
+			locked_until = NOW() + $1 * INTERVAL '1 second'
+		WHERE id = (
+			SELECT id FROM knoks
+			WHERE (extraction_status = 'pending' AND next_attempt_at <= NOW())
+			   OR (extraction_status = 'processing' AND COALESCE(locked_until, '-infinity') < NOW())
+			ORDER BY next_attempt_at
+			LIMIT 1
+			FOR UPDATE SKIP LOCKED
 		)
-		return fmt.Errorf("failed to update extraction status: %w", err)
-	}
+		RETURNING ` + knokColumns
 
-	rowsAffected, err := result.RowsAffected()
+	knok, err := r.scanKnokRow(r.db.QueryRowContext(ctx, query, lockFor.Seconds()))
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
 	if err != nil {
-		r.logger.Error("Failed to get rows affected", "error", err)
-		return fmt.Errorf("failed to get rows affected: %w", err)
+		return nil, fmt.Errorf("failed to claim extraction: %w", err)
 	}
+	return knok, nil
+}
 
-	if rowsAffected == 0 {
-		r.logger.Warn("No knok found for status update", "knok_id", id)
-		return fmt.Errorf("knok not found: %s", id)
+// RetryExtraction puts a claimed knok back in the queue after a delay. It does
+// nothing if the knok was requeued in the meantime.
+func (r *KnokRepository) RetryExtraction(ctx context.Context, id uuid.UUID, reason string, delay time.Duration) error {
+	_, err := r.db.ExecContext(ctx, `
+		UPDATE knoks SET
+			extraction_status = 'pending',
+			next_attempt_at = NOW() + $2 * INTERVAL '1 second',
+			locked_until = NULL,
+			last_error = $3
+		WHERE id = $1 AND extraction_status = 'processing'`,
+		id, delay.Seconds(), reason)
+	if err != nil {
+		return fmt.Errorf("failed to schedule extraction retry: %w", err)
 	}
+	return nil
+}
 
-	r.logger.Info("Extraction status updated successfully",
-		"knok_id", id,
-		"status", status,
-		"rows_affected", rowsAffected,
-	)
-
+// QueueExtraction queues a knok for a fresh metadata extraction
+func (r *KnokRepository) QueueExtraction(ctx context.Context, id uuid.UUID) error {
+	_, err := r.db.ExecContext(ctx, `
+		UPDATE knoks SET
+			extraction_status = 'pending',
+			attempts = 0,
+			next_attempt_at = NOW(),
+			locked_until = NULL,
+			last_error = NULL,
+			updated_at = NOW()
+		WHERE id = $1`, id)
+	if err != nil {
+		return fmt.Errorf("failed to queue extraction: %w", err)
+	}
 	return nil
 }

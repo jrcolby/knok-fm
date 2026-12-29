@@ -10,7 +10,6 @@ import (
 	"knock-fm/internal/pkg/logger"
 	"knock-fm/internal/pkg/urldetector"
 	"knock-fm/internal/repository/postgres"
-	"knock-fm/internal/repository/redis"
 	"knock-fm/internal/service/platforms"
 	"log/slog"
 	"os"
@@ -104,26 +103,10 @@ func main() {
 	}
 	log.Info("Successfully connected to database")
 
-	// Connect to Redis
-	redisClient, err := redis.NewClient(cfg.RedisURL, log)
-	if err != nil {
-		log.Error("Failed to connect to Redis", "error", err)
-		os.Exit(1)
-	}
-	defer redisClient.Close()
-
-	// Test Redis connection
-	if err := redis.HealthCheck(context.Background(), redisClient); err != nil {
-		log.Error("Failed to ping Redis", "error", err)
-		os.Exit(1)
-	}
-	log.Info("Successfully connected to Redis")
-
 	// Create repositories
 	knokRepo := postgres.NewKnokRepository(db, log)
 	serverRepo := postgres.NewServerRepository(db, log)
 	platformRepo := postgres.NewPlatformRepository(db, log)
-	queueRepo := redis.NewQueueRepository(redisClient, log)
 
 	// Create and load platform loader
 	platformLoader := platforms.NewLoader(platformRepo, log)
@@ -142,7 +125,6 @@ func main() {
 		discord:      discord,
 		knokRepo:     knokRepo,
 		serverRepo:   serverRepo,
-		queueRepo:    queueRepo,
 		urlDetector:  urlDet,
 		logger:       log,
 		channelID:    *channelID,
@@ -181,7 +163,6 @@ type Seeder struct {
 	discord     *discordgo.Session
 	knokRepo    domain.KnokRepository
 	serverRepo  domain.ServerRepository
-	queueRepo   domain.QueueRepository
 	urlDetector *urldetector.Detector
 	logger      *slog.Logger
 
@@ -458,6 +439,7 @@ func (s *Seeder) processURL(ctx context.Context, message *discordgo.Message, url
 		DiscordMessageID: message.ID,
 		DiscordChannelID: message.ChannelID,
 		MessageContent:   &message.Content,
+		IsKnockermix:     domain.HasKnockermixTag(message.Content),
 		ExtractionStatus: domain.ExtractionStatusPending,
 		PostedAt:         message.Timestamp,
 		CreatedAt:        now,
@@ -474,26 +456,7 @@ func (s *Seeder) processURL(ctx context.Context, message *discordgo.Message, url
 	)
 	stats.KnoksCreated++
 
-	// Queue metadata extraction job
-	jobPayload := map[string]interface{}{
-		"knok_id":            knokID.String(),
-		"url":                urlInfo.URL,
-		"platform":           urlInfo.Platform,
-		"discord_message_id": message.ID,
-		"discord_channel_id": message.ChannelID,
-		"discord_guild_id":   s.guildID,
-		"discord_user_id":    message.Author.ID,
-		"message_content":    message.Content,
-	}
-
-	if err := s.queueRepo.Enqueue(ctx, domain.JobTypeExtractMetadata, jobPayload); err != nil {
-		return fmt.Errorf("failed to queue metadata extraction job: %w", err)
-	}
-
-	s.logger.Debug("Queued metadata extraction job",
-		"knok_id", knokID,
-		"url", urlInfo.URL,
-	)
+	// A pending knok is already queued for metadata extraction
 	stats.JobsQueued++
 
 	return nil

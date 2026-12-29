@@ -1,4 +1,9 @@
-import type { KnoksResponse, KnokDto, DeleteKnokResponse } from "./types";
+import type {
+  KnoksResponse,
+  KnokDto,
+  DeleteKnokResponse,
+  UpdateKnokRequest,
+} from "./types";
 
 const API_BASE_URL =
   import.meta.env.VITE_API_BASE_URL || "http://localhost:8080";
@@ -71,8 +76,13 @@ class ApiClient {
   }
 
   // Get all knoks globally (across all servers)
-  async getKnoks(cursor?: string, limit: number = 25): Promise<KnoksResponse> {
+  async getKnoks(
+    cursor?: string,
+    limit: number = 25,
+    knockermixOnly = false
+  ): Promise<KnoksResponse> {
     const params = new URLSearchParams();
+    if (knockermixOnly) params.set("knockermix", "true");
     if (cursor) params.set("cursor", cursor);
     if (limit !== 25) params.set("limit", limit.toString());
 
@@ -100,8 +110,13 @@ class ApiClient {
     return this.request<KnoksResponse>(endpoint);
   }
 
-  async searchKnoks(query: string, cursor?: string): Promise<KnoksResponse> {
+  async searchKnoks(
+    query: string,
+    cursor?: string,
+    knockermixOnly = false
+  ): Promise<KnoksResponse> {
     const params = new URLSearchParams();
+    if (knockermixOnly) params.set("knockermix", "true");
     params.set("q", query);
     if (cursor) params.set("cursor", cursor);
     const queryString = params.toString();
@@ -111,14 +126,22 @@ class ApiClient {
     return this.request<KnoksResponse>(endpoint);
   }
 
-  async getRandomKnok(): Promise<KnoksResponse> {
-    const knok = await this.request<KnokDto>("/api/v1/knoks/random");
+  async getRandomKnok(knockermixOnly = false): Promise<KnoksResponse> {
     // Wrap single knok in KnoksResponse format for consistency
-    return {
-      knoks: [knok],
-      has_more: false,
-    };
+    try {
+      const knok = await this.request<KnokDto>(
+        `/api/v1/knoks/random${knockermixOnly ? "?knockermix=true" : ""}`
+      );
+      return { knoks: [knok], has_more: false };
+    } catch (error) {
+      // Nothing to pick from is an empty result, not a failure
+      if (error instanceof ApiError && error.status === 404) {
+        return { knoks: [], has_more: false };
+      }
+      throw error;
+    }
   }
+
   async healthCheck(): Promise<{ status: string }> {
     return this.request<{ status: string }>("/health");
   }
@@ -147,6 +170,24 @@ class ApiClient {
         },
       }
     );
+  }
+
+  /**
+   * Edit a knok (admin only)
+   */
+  async updateKnok(
+    id: string,
+    changes: UpdateKnokRequest,
+    apiKey: string
+  ): Promise<KnokDto> {
+    return this.request<KnokDto>(`/api/v1/admin/knoks/${id}`, {
+      method: 'PATCH',
+      headers: {
+        'Authorization': `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(changes),
+    });
   }
 
   /**

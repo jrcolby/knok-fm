@@ -1,6 +1,8 @@
 import { useEffect } from "react";
 import { useSearchParams } from "react-router";
 import { KnokCard } from "../components/KnokCard";
+import { JanitorRow } from "../components/JanitorRow";
+import { useAdmin } from "../contexts/AdminContext";
 import { useInfiniteKnoks } from "../hooks/useInfiniteKnoks";
 import { useIntersectionObserver } from "../hooks/useIntersectionObserver";
 import { useScrollBehavior } from "../hooks/useScrollBehavior";
@@ -12,6 +14,9 @@ export function KnokTimeline() {
   const [searchParams] = useSearchParams();
   const searchQuery = searchParams.get("q")?.trim() || "";
   const randomTrigger = searchParams.get("random");
+
+  const knockermixOnly = searchParams.has("knockermix");
+  const { isAdmin } = useAdmin();
 
   const isSearchMode = !!searchQuery;
   const isRandomMode = !!randomTrigger;
@@ -27,6 +32,7 @@ export function KnokTimeline() {
     refetch,
   } = useInfiniteKnoks({
     searchQuery: isSearchMode ? searchQuery : undefined,
+    knockermixOnly,
     enabled: !isRandomMode,
   });
 
@@ -37,8 +43,8 @@ export function KnokTimeline() {
     error: randomError,
     refetch: refetchRandom,
   } = useQuery({
-    queryKey: ["random-knok", randomTrigger],
-    queryFn: () => apiClient.getRandomKnok(),
+    queryKey: ["knoks", "random", randomTrigger, { knockermixOnly }],
+    queryFn: () => apiClient.getRandomKnok(knockermixOnly),
     enabled: false, // Manual control
     staleTime: 0, // Don't cache random results
   });
@@ -58,7 +64,7 @@ export function KnokTimeline() {
   }, [randomTrigger, refetchRandom]);
 
   // Scroll behavior for search/random changes
-  useScrollBehavior(searchQuery, randomTrigger);
+  useScrollBehavior(searchQuery, randomTrigger, knockermixOnly);
 
   // Determine current data and state
   const currentKnoks = isRandomMode ? randomData?.knoks || [] : knoks;
@@ -123,7 +129,11 @@ export function KnokTimeline() {
 
   return (
     <div className="relative knok-gradient-bg" style={containerStyle}>
-      <div className="max-w-3xl mx-auto p-8 relative z-10">
+      <div
+        className={`mx-auto relative z-10 ${
+          isAdmin ? "max-w-5xl p-2 sm:p-4" : "max-w-3xl p-8"
+        }`}
+      >
         {currentKnoks.length === 0 ? (
           <div className="text-center py-12">
             <div className="text-neutral-300 text-lg mb-2">
@@ -131,6 +141,8 @@ export function KnokTimeline() {
                 ? "No random knok found"
                 : isSearchMode
                 ? `No results found for "${searchQuery}"`
+                : knockermixOnly
+                ? "No knockermixes yet"
                 : "No knoks found"}
             </div>
             <div className="text-neutral-400">
@@ -138,15 +150,23 @@ export function KnokTimeline() {
                 ? "Try rolling the dice again"
                 : isSearchMode
                 ? "Try a different search term"
+                : knockermixOnly
+                ? "Add #knockermix to a Discord post to tag one"
                 : ""}
             </div>
           </div>
         ) : (
           <div className="space-y-6">
             {/* Knok list */}
-            {currentKnoks.map((knok) => (
-              <KnokCard key={knok.id} knok={knok} />
-            ))}
+            {isAdmin ? (
+              <ul className="divide-y divide-stone-800 rounded-lg border border-stone-700 bg-knok-bg">
+                {currentKnoks.map((knok) => (
+                  <JanitorRow key={knok.id} knok={knok} />
+                ))}
+              </ul>
+            ) : (
+              currentKnoks.map((knok) => <KnokCard key={knok.id} knok={knok} />)
+            )}
 
             {/* Infinite scroll loading trigger */}
             {!isRandomMode && hasNextPage && (

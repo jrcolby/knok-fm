@@ -6,12 +6,10 @@ help: ## Show this help message
 	@echo "Available commands:"
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-20s\033[0m %s\n", $$1, $$2}'
 
-dev-services: ## Start development PostgreSQL and Redis
+dev-services: ## Start development PostgreSQL
 	docker-compose -f docker-compose.dev.yml up -d
 	@echo "✅ Development services started"
 	@echo "   PostgreSQL: localhost:5432 (user: dev, pass: devpass, db: knockfm)"
-	@echo "   Redis: localhost:6379"
-	@echo "   Redis UI: http://localhost:8081"
 
 dev-services-stop: ## Stop development services
 	docker-compose -f docker-compose.dev.yml down
@@ -23,12 +21,10 @@ dev-bot: ## Run Discord bot in development mode
 	@source .env 2>/dev/null || true && \
 	echo "🔑 Environment variables:" && \
 	echo "  DATABASE_URL: postgresql://dev:devpass@localhost:5432/knockfm?sslmode=disable" && \
-	echo "  REDIS_URL: redis://localhost:6379" && \
 	echo "  LOG_LEVEL: debug" && \
 	echo "  DISCORD_TOKEN: $${DISCORD_TOKEN:0:20}..." && \
 	echo "🚀 Starting bot service..." && \
 	DATABASE_URL="postgresql://dev:devpass@localhost:5432/knockfm?sslmode=disable" \
-	REDIS_URL="redis://localhost:6379" \
 	LOG_LEVEL="debug" \
 	DISCORD_TOKEN="$$DISCORD_TOKEN" \
 	go run cmd/bot/main.go
@@ -40,12 +36,10 @@ dev-worker: ## Run background worker in development mode
 	@source .env 2>/dev/null || true && \
 	echo "🔑 Environment variables:" && \
 	echo "  DATABASE_URL: postgresql://dev:devpass@localhost:5432/knockfm?sslmode=disable" && \
-	echo "  REDIS_URL: redis://localhost:6379" && \
 	echo "  LOG_LEVEL: debug" && \
 	echo "  DISCORD_TOKEN: $${DISCORD_TOKEN:0:20}... (worker doesn't need this)" && \
 	echo "🚀 Starting worker service..." && \
 	DATABASE_URL="postgresql://dev:devpass@localhost:5432/knockfm?sslmode=disable" \
-	REDIS_URL="redis://localhost:6379" \
 	LOG_LEVEL="debug" \
 	go run cmd/worker/main.go
 
@@ -56,13 +50,11 @@ dev-api: ## Run API server in development mode
 	@source .env 2>/dev/null || true && \
 	echo "🔑 Environment variables:" && \
 	echo "  DATABASE_URL: postgresql://dev:devpass@localhost:5432/knockfm?sslmode=disable" && \
-	echo "  REDIS_URL: redis://localhost:6379" && \
 	echo "  LOG_LEVEL: debug" && \
 	echo "  PORT: 8080" && \
 	echo "  ADMIN_API_KEY: $${ADMIN_API_KEY:+[SET]}$${ADMIN_API_KEY:-[NOT SET]}" && \
 	echo "🚀 Starting API service..." && \
 	DATABASE_URL="postgresql://dev:devpass@localhost:5432/knockfm?sslmode=disable" \
-	REDIS_URL="redis://localhost:6379" \
 	LOG_LEVEL="debug" \
 	PORT="8080" \
 	ADMIN_API_KEY="$$ADMIN_API_KEY" \
@@ -75,7 +67,6 @@ seed-channel: ## Seed database from Discord channel (requires -channel and -guil
 	@source .env 2>/dev/null || true && \
 	echo "🔑 Environment variables:" && \
 	echo "  DATABASE_URL: postgresql://dev:devpass@localhost:5432/knockfm?sslmode=disable" && \
-	echo "  REDIS_URL: redis://localhost:6379" && \
 	echo "  LOG_LEVEL: info" && \
 	echo "  DISCORD_TOKEN: $${DISCORD_TOKEN:0:20}..." && \
 	echo "" && \
@@ -96,7 +87,6 @@ seed-channel: ## Seed database from Discord channel (requires -channel and -guil
 	fi && \
 	echo "🚀 Starting seeder with args: $(ARGS)" && \
 	DATABASE_URL="postgresql://dev:devpass@localhost:5432/knockfm?sslmode=disable" \
-	REDIS_URL="redis://localhost:6379" \
 	LOG_LEVEL="info" \
 	DISCORD_TOKEN="$$DISCORD_TOKEN" \
 	go run cmd/seeder/main.go $(ARGS)
@@ -128,7 +118,6 @@ setup-env: ## Create example .env file
 		echo "LOG_LEVEL=debug" >> .env; \
 		echo "STATIC_DIR=./web/build" >> .env; \
 		echo "DATABASE_URL=postgresql://dev:devpass@localhost:5432/knockfm" >> .env; \
-		echo "REDIS_URL=redis://localhost:6379" >> .env; \
 		echo "DISCORD_TOKEN=your_discord_bot_token_here" >> .env; \
 		echo "✅ Created .env file - please edit DISCORD_TOKEN"; \
 	else \
@@ -169,7 +158,7 @@ check-prod-config:
 
 deploy: check-prod-config ## Deploy to production (rebuild and restart all services)
 	@echo "🚀 Deploying to production..."
-	ssh $(PROD_SSH_HOST) 'cd $(PROD_APP_DIR) && git pull origin main && docker compose -f docker-compose.prod.yml build && docker compose -f docker-compose.prod.yml up -d'
+	ssh $(PROD_SSH_HOST) 'cd $(PROD_APP_DIR) && git pull origin main && docker compose -f docker-compose.prod.yml build && docker compose -f docker-compose.prod.yml up -d --remove-orphans'
 	@echo "✅ Deployment complete!"
 
 deploy-worker: check-prod-config ## Deploy only worker service

@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"crypto/subtle"
 	"log/slog"
 	"net/http"
 	"os"
@@ -16,8 +17,8 @@ type AdminAuth struct {
 func NewAdminAuth(logger *slog.Logger) *AdminAuth {
 	apiKey := os.Getenv("ADMIN_API_KEY")
 	if apiKey == "" {
-		logger.Warn("ADMIN_API_KEY not set - admin endpoints will be unprotected!")
-		logger.Warn("Set ADMIN_API_KEY environment variable to enable authentication")
+		logger.Warn("ADMIN_API_KEY not set - admin endpoints are disabled")
+		logger.Warn("Set ADMIN_API_KEY environment variable to enable them")
 	}
 
 	return &AdminAuth{
@@ -29,10 +30,9 @@ func NewAdminAuth(logger *slog.Logger) *AdminAuth {
 // Middleware returns the authentication middleware handler
 func (a *AdminAuth) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// If no API key is configured, allow all requests (development mode)
+		// Fail closed: a missing key must never expose the admin endpoints
 		if a.adminAPIKey == "" {
-			a.logger.Debug("Admin auth bypassed - no API key configured")
-			next.ServeHTTP(w, r)
+			http.Error(w, "Admin endpoints are disabled", http.StatusServiceUnavailable)
 			return
 		}
 
@@ -49,7 +49,7 @@ func (a *AdminAuth) Middleware(next http.Handler) http.Handler {
 
 		// Expect format: "Bearer <api_key>"
 		expectedAuth := "Bearer " + a.adminAPIKey
-		if authHeader != expectedAuth {
+		if subtle.ConstantTimeCompare([]byte(authHeader), []byte(expectedAuth)) != 1 {
 			a.logger.Warn("Admin request rejected - invalid API key",
 				"path", r.URL.Path,
 				"remote_addr", r.RemoteAddr,

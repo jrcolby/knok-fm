@@ -1,18 +1,15 @@
 package main
 
 import (
-	"context"
 	"database/sql"
 	"fmt"
 	"knock-fm/internal/config"
 	"knock-fm/internal/pkg/logger"
 	"knock-fm/internal/repository/postgres"
-	"knock-fm/internal/repository/redis"
 	"knock-fm/internal/service/worker"
 	"os"
 	"os/signal"
 	"syscall"
-	"time"
 
 	_ "github.com/lib/pq"
 )
@@ -51,31 +48,11 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Connect to Redis
-	redisClient, err := redis.NewClient(cfg.RedisURL, log)
-	if err != nil {
-		log.Error("Failed to connect to Redis", "error", err)
-		os.Exit(1)
-	}
-	defer redisClient.Close()
-
-	// Test Redis connection
-	if err := redisClient.Ping(context.Background()).Err(); err != nil {
-		log.Error("Failed to ping Redis", "error", err)
-		os.Exit(1)
-	}
-
 	// Create repositories
-	queueRepo := redis.NewQueueRepository(redisClient, log)
 	knokRepo := postgres.NewKnokRepository(db, log)
-	serverRepo := postgres.NewServerRepository(db, log)
 
 	// Create worker service
-	workerService, err := worker.New(cfg, log, knokRepo, serverRepo, queueRepo)
-	if err != nil {
-		log.Error("Failed to create worker service", "error", err)
-		os.Exit(1)
-	}
+	workerService := worker.New(log, knokRepo)
 
 	// Create a channel to track shutdown completion
 	done := make(chan struct{})
@@ -99,10 +76,6 @@ func main() {
 	case <-done:
 		log.Info("Worker service completed")
 	}
-
-	// Graceful shutdown with timeout
-	_, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
 
 	// Stop worker service
 	if err := workerService.Stop(); err != nil {

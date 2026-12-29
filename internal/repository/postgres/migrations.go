@@ -183,6 +183,35 @@ var migrations = []Migration{
 				WHERE id = 'spotify';
 		`,
 	},
+	{
+		Version: 8,
+		Name:    "add_is_knockermix",
+		SQL: `
+			-- Mixes made by someone in the crew, tagged #knockermix in Discord
+			ALTER TABLE knoks ADD COLUMN IF NOT EXISTS is_knockermix BOOLEAN NOT NULL DEFAULT FALSE;
+			CREATE INDEX IF NOT EXISTS idx_knoks_knockermix_posted
+				ON knoks(posted_at DESC) WHERE is_knockermix;
+			-- Pick up anything already tagged (keep in step with domain.HasKnockermixTag)
+			UPDATE knoks SET is_knockermix = TRUE
+				WHERE message_content ~* '(^|[^[:alnum:]_/])#knockermix(es)?\y';
+		`,
+	},
+	{
+		Version: 9,
+		Name:    "knoks_as_extraction_queue",
+		SQL: `
+			-- The knoks table is now the metadata extraction queue (was Redis)
+			ALTER TABLE knoks ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0;
+			ALTER TABLE knoks ADD COLUMN IF NOT EXISTS next_attempt_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW();
+			ALTER TABLE knoks ADD COLUMN IF NOT EXISTS locked_until TIMESTAMP WITH TIME ZONE;
+			ALTER TABLE knoks ADD COLUMN IF NOT EXISTS last_error TEXT;
+			CREATE INDEX IF NOT EXISTS idx_knoks_extraction_queue
+				ON knoks(next_attempt_at) WHERE extraction_status IN ('pending', 'processing');
+			-- Rows the old queue stranded: pending and processing ones are picked up
+			-- as they are, failed ones get another go
+			UPDATE knoks SET extraction_status = 'pending' WHERE extraction_status = 'failed';
+		`,
+	},
 }
 
 // RunMigrations executes all pending database migrations

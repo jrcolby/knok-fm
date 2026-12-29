@@ -15,17 +15,18 @@ import (
 	"github.com/go-rod/rod"
 	"github.com/go-rod/rod/lib/launcher"
 	"github.com/go-rod/rod/lib/proto"
-	"github.com/google/uuid"
 	"golang.org/x/net/html"
 )
 
-// JobProcessor handles different types of background jobs
+// JobProcessor extracts metadata for knoks
 type JobProcessor struct {
-	logger           *slog.Logger
-	knokRepo         domain.KnokRepository
-	serverRepo       domain.ServerRepository
-	oembedExtractor  *OEmbedExtractor
+	logger          *slog.Logger
+	knokRepo        domain.KnokRepository
+	oembedExtractor *OEmbedExtractor
 }
+
+// unknownTitle is what extraction falls back to when it finds nothing at all
+const unknownTitle = "Unknown Title"
 
 const (
 	browserUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
@@ -35,7 +36,6 @@ const (
 func NewJobProcessor(
 	logger *slog.Logger,
 	knokRepo domain.KnokRepository,
-	serverRepo domain.ServerRepository,
 ) *JobProcessor {
 	// Initialize oEmbed registry and extractor
 	oembedRegistry, err := NewOEmbedRegistry()
@@ -45,7 +45,6 @@ func NewJobProcessor(
 		return &JobProcessor{
 			logger:     logger,
 			knokRepo:   knokRepo,
-			serverRepo: serverRepo,
 		}
 	}
 
@@ -56,144 +55,77 @@ func NewJobProcessor(
 	return &JobProcessor{
 		logger:          logger,
 		knokRepo:        knokRepo,
-		serverRepo:      serverRepo,
 		oembedExtractor: oembedExtractor,
 	}
 }
 
-// ProcessMetadataExtraction processes metadata extraction jobs
-func (p *JobProcessor) ProcessMetadataExtraction(ctx context.Context, payload map[string]interface{}, logger *slog.Logger) error {
-	// Extract job parameters
-	knokIDStr, ok := payload["knok_id"].(string)
-	if !ok {
-		return fmt.Errorf("missing or invalid knok_id in payload")
-	}
+// ProcessMetadataExtraction extracts and saves metadata for a claimed knok. It
+// returns an error, leaving the knok unsaved, if the page yielded nothing.
+func (p *JobProcessor) ProcessMetadataExtraction(ctx context.Context, claimed *domain.Knok, logger *slog.Logger) error {
+	logger.Info("Processing metadata extraction", "url", claimed.URL, "platform", claimed.Platform)
 
-	knokID, err := uuid.Parse(knokIDStr)
+	extracted, method, err := p.extractMetadataWithFallbacks(ctx, claimed.URL)
 	if err != nil {
-		return fmt.Errorf("invalid knok_id format: %w", err)
+		return fmt.Errorf("failed to extract metadata: %w", err)
 	}
-
-	url, ok := payload["url"].(string)
-	if !ok {
-		return fmt.Errorf("missing or invalid url in payload")
+	if extracted["title"] == "" || extracted["title"] == unknownTitle {
+		return fmt.Errorf("no metadata found at %s", claimed.URL)
 	}
+	return p.save(ctx, claimed, extracted, method, logger)
+}
 
-	platform, ok := payload["platform"].(string)
-	if !ok {
-		return fmt.Errorf("missing or invalid platform in payload")
+// PublishWithoutMetadata finishes a knok whose extraction keeps failing, so the
+// link still shows up on the site. Metadata from an earlier extraction is kept.
+func (p *JobProcessor) PublishWithoutMetadata(ctx context.Context, claimed *domain.Knok, logger *slog.Logger) error {
+	if claimed.Title == nil {
+		return p.save(ctx, claimed, map[string]string{
+			"title":       unknownTitle,
+			"description": claimed.URL,
+		}, "error_fallback", logger)
 	}
+	return p.save(ctx, claimed, nil, "", logger)
+}
 
-	logger.Info("Processing metadata extraction job",
-		"knok_id", knokID,
-		"url", url,
-		"platform", platform,
-	)
-
-	// Update knok status to processing (if knok repo is available)
-	if p.knokRepo != nil {
-		if err := p.knokRepo.UpdateExtractionStatus(ctx, knokID, domain.ExtractionStatusProcessing); err != nil {
-			logger.Warn("Failed to update knok status to processing", "error", err)
-		}
-	}
-
-	// Extract metadata using three-tier strategy
-	extractedMetadata, extractionMethod, err := p.extractMetadataWithFallbacks(ctx, url)
+// save marks the knok complete, applying extracted metadata unless it is nil
+func (p *JobProcessor) save(ctx context.Context, claimed *domain.Knok, extracted map[string]string, method string, logger *slog.Logger) error {
+	// Reload, since a janitor may have edited it while extraction was running
+	knok, err := p.knokRepo.GetByID(ctx, claimed.ID)
 	if err != nil {
-		logger.Error("Failed to extract metadata with fallbacks", "error", err, "url", url)
-		// Create minimal fallback metadata
-		extractedMetadata = map[string]string{
-			"title": "Unknown Title",
-		}
-		extractionMethod = "error_fallback"
+		return fmt.Errorf("failed to get knok for update: %w", err)
+	}
+	if knok.ExtractionStatus != domain.ExtractionStatusProcessing || knok.URL != claimed.URL {
+		logger.Info("Knok was requeued during extraction, discarding result")
+		return nil
 	}
 
-	// Create metadata with extracted data and extraction method info
-	metadata := map[string]interface{}{
-		"title":             extractedMetadata["title"],
-		"description":       extractedMetadata["description"],
-		"image":             extractedMetadata["image"],
-		"site_name":         extractedMetadata["site_name"],
-		"extraction_method": extractionMethod,
-		"extracted_at":      time.Now().Unix(),
-	}
-
-	p.logger.Info("Metadata extraction completed",
-		"extraction_method", extractionMethod,
-		"title", metadata["title"],
-		"description", metadata["description"],
-		"image", metadata["image"],
-		"site_name", metadata["site_name"])
-
-	// Update knok with extracted metadata (if knok repo is available)
-	if p.knokRepo != nil {
-		knok, err := p.knokRepo.GetByID(ctx, knokID)
-		if err != nil {
-			return fmt.Errorf("failed to get knok for update: %w", err)
-		}
-
-		// Update knok title with extracted metadata
-		if title, ok := metadata["title"].(string); ok {
-			knok.Title = &title
-		}
-
-		// Update metadata field
-		knok.Metadata = map[string]interface{}{
-			"extraction_method": extractionMethod,
+	if extracted != nil {
+		// Keeps any fields a janitor set by hand
+		knok.ApplyExtractedMetadata(map[string]interface{}{
+			"extraction_method": method,
 			"extraction_time":   time.Now().Unix(),
-			"image":             metadata["image"],
-			"site_name":         metadata["site_name"],
-			"title":             metadata["title"],
-			"description":       metadata["description"],
-		}
-
-		// Update extraction status
-		knok.ExtractionStatus = domain.ExtractionStatusComplete
+			"image":             extracted["image"],
+			"site_name":         extracted["site_name"],
+			"title":             extracted["title"],
+			"description":       extracted["description"],
+		})
 
 		// OG URL writeback: if og:url differs from canonical URL, re-canonicalize
-		if ogURL, ok := extractedMetadata["url"]; ok && ogURL != "" {
+		if ogURL := extracted["url"]; ogURL != "" {
 			canonicalized, err := urldetector.CanonicalizeURL(ogURL)
 			if err == nil && canonicalized != knok.CanonicalURL {
 				logger.Info("OG URL writeback: updating canonical URL",
-					"knok_id", knokID,
 					"old_canonical", knok.CanonicalURL,
 					"og_url", ogURL,
 					"new_canonical", canonicalized)
 				knok.CanonicalURL = canonicalized
 			}
 		}
-
-		// Update knok in database
-		if err := p.knokRepo.Update(ctx, knok); err != nil {
-			return fmt.Errorf("failed to update knok: %w", err)
-		}
-
-		logger.Info("Metadata extraction completed successfully",
-			"knok_id", knokID,
-			"title", knok.Title,
-		)
-	} else {
-		logger.Info("Metadata extraction completed (no knok repo available)",
-			"knok_id", knokID,
-		)
 	}
 
-	return nil
-}
-
-// ProcessKnok processes knok processing jobs
-func (p *JobProcessor) ProcessKnok(ctx context.Context, payload map[string]interface{}, logger *slog.Logger) error {
-	// This would handle additional knok processing beyond metadata extraction
-	// For now, just log that we received the job
-	logger.Info("Processing knok job", "payload", payload)
-	return nil
-}
-
-// ProcessNotification processes notification jobs
-func (p *JobProcessor) ProcessNotification(ctx context.Context, payload map[string]interface{}, logger *slog.Logger) error {
-	// This would handle sending notifications about completed jobs
-	// For now, just log that we received the job
-	logger.Info("Processing notification job", "payload", payload)
+	knok.ExtractionStatus = domain.ExtractionStatusComplete
+	if err := p.knokRepo.Update(ctx, knok); err != nil {
+		return fmt.Errorf("failed to update knok: %w", err)
+	}
 	return nil
 }
 
@@ -682,7 +614,7 @@ func (p *JobProcessor) extractMetadataWithFallbacks(ctx context.Context, url str
 	title, titleErr := p.extractTitleFromURL(ctx, url)
 	if titleErr != nil {
 		p.logger.Warn("Title extraction failed", "error", titleErr, "url", url)
-		title = "Unknown Title"
+		title = unknownTitle
 	}
 
 	// Check if we have sufficient metadata from HTTP parsing

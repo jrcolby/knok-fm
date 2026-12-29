@@ -14,21 +14,6 @@ services:
       timeout: 5s
       retries: 5
 
-  # Redis Queue
-  redis:
-    image: redis:7-alpine
-    restart: unless-stopped
-    env_file: .env.prod
-    volumes:
-      - redis_data:/data
-    networks:
-      - backend
-    healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-
   # Discord Bot Service
   bot:
     build:
@@ -38,8 +23,6 @@ services:
     env_file: .env.prod
     depends_on:
       postgres:
-        condition: service_healthy
-      redis:
         condition: service_healthy
     networks:
       - backend
@@ -65,8 +48,6 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-      redis:
-        condition: service_healthy
     networks:
       - backend
     healthcheck:
@@ -90,8 +71,6 @@ services:
     env_file: .env.prod
     depends_on:
       postgres:
-        condition: service_healthy
-      redis:
         condition: service_healthy
     networks:
       - backend
@@ -128,8 +107,6 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-      redis:
-        condition: service_healthy
     networks:
       - backend
     profiles:
@@ -160,7 +137,6 @@ services:
 
 volumes:
   postgres_data:
-  redis_data:
   caddy_data:
   caddy_config:
 

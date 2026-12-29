@@ -15,17 +15,25 @@ type KnokRepository interface {
 	// GetByDiscordMessage retrieves a knok by Discord message ID
 	GetByDiscordMessage(ctx context.Context, messageID string) (*Knok, error)
 
-	// Search performs full-text search on knoks within a server with cursor pagination
-	Search(ctx context.Context, query string, cursor *time.Time, limit int) ([]*Knok, error)
+	// Search performs full-text search on knoks with cursor pagination
+	Search(ctx context.Context, query string, knockermixOnly bool, cursor *time.Time, limit int) ([]*Knok, error)
 
 	// Get random knok
-	GetRandom(ctx context.Context) (*Knok, error)
+	GetRandom(ctx context.Context, knockermixOnly bool) (*Knok, error)
 
 	// Create inserts a new knok
 	Create(ctx context.Context, knok *Knok) error
 
 	// Update modifies an existing knok
 	Update(ctx context.Context, knok *Knok) error
+
+	// SetKnockermix flags or unflags a knok as a crew mix. Update deliberately
+	// leaves this column alone so concurrent metadata writes can't clobber it.
+	SetKnockermix(ctx context.Context, id uuid.UUID, isKnockermix bool) error
+
+	// MarkKnockermixByMessage flags every knok from a Discord message as a crew
+	// mix and returns how many changed
+	MarkKnockermixByMessage(ctx context.Context, messageID string) (int64, error)
 
 	// Delete removes a knok by ID
 	Delete(ctx context.Context, id uuid.UUID) error
@@ -37,7 +45,7 @@ type KnokRepository interface {
 	GetByCanonicalURL(ctx context.Context, serverID, canonicalURL string) (*Knok, error)
 
 	// GetRecent gets the most recent knoks across all servers with cursor pagination (global timeline)
-	GetRecent(ctx context.Context, cursor *time.Time, limit int) ([]*Knok, error)
+	GetRecent(ctx context.Context, knockermixOnly bool, cursor *time.Time, limit int) ([]*Knok, error)
 
 	// GetRecentByServer gets the most recent knoks for a server with cursor pagination
 	GetRecentByServer(ctx context.Context, serverID string, cursor *time.Time, limit int) ([]*Knok, error)
@@ -45,8 +53,19 @@ type KnokRepository interface {
 	// GetByPlatform gets knoks filtered by platform within a server
 	GetByPlatform(ctx context.Context, serverID, platform string, offset, limit int) ([]*Knok, int, error)
 
-	// UpdateExtractionStatus updates the metadata extraction status
-	UpdateExtractionStatus(ctx context.Context, id uuid.UUID, status string) error
+	// The knoks table doubles as the metadata extraction queue: a pending row is
+	// a queued job, so creating a pending knok is all it takes to queue one.
+
+	// ClaimNextExtraction takes the next knok due for extraction, or returns nil
+	// if there is none. A claim not finished within lockFor (say, because the
+	// worker died) lapses and the knok can be claimed again.
+	ClaimNextExtraction(ctx context.Context, lockFor time.Duration) (*Knok, error)
+
+	// RetryExtraction puts a claimed knok back in the queue after a delay
+	RetryExtraction(ctx context.Context, id uuid.UUID, reason string, delay time.Duration) error
+
+	// QueueExtraction queues a knok for a fresh extraction, resetting its attempts
+	QueueExtraction(ctx context.Context, id uuid.UUID) error
 }
 
 // ServerRepository defines the interface for platform data operations
@@ -80,46 +99,3 @@ type ServerRepository interface {
 	// UpdateSettings updates just the settings field for a server
 	UpdateSettings(ctx context.Context, id string, settings map[string]interface{}) error
 }
-
-// QueueRepository defines the interface for job queue operations
-type QueueRepository interface {
-	// Enqueue adds a new job to the queue
-	Enqueue(ctx context.Context, jobType string, payload interface{}) error
-
-	// Dequeue retrieves the next job from the queue
-	Dequeue(ctx context.Context, jobType string) (*QueueJob, error)
-
-	// Complete marks a job as completed
-	Complete(ctx context.Context, jobID string) error
-
-	// Fail marks a job as failed with error details
-	Fail(ctx context.Context, jobID string, errorMsg string) error
-
-	// GetPendingCount returns the number of pending jobs
-	GetPendingCount(ctx context.Context, jobType string) (int, error)
-}
-
-// QueueJob represents a job in the processing queue
-type QueueJob struct {
-	ID        string                 `json:"id"`
-	Type      string                 `json:"type"`
-	Payload   map[string]interface{} `json:"payload"`
-	Status    string                 `json:"status"`
-	CreatedAt string                 `json:"created_at"`
-	UpdatedAt *string                `json:"updated_at"`
-}
-
-// Job types
-const (
-	JobTypeExtractMetadata = "extract_metadata"
-	JobTypeProcessKnok     = "process_knok"
-	JobTypeNotifyComplete  = "notify_complete"
-)
-
-// Job statuses
-const (
-	JobStatusPending    = "pending"
-	JobStatusProcessing = "processing"
-	JobStatusCompleted  = "completed"
-	JobStatusFailed     = "failed"
-)

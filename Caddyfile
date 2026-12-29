@@ -1,8 +1,17 @@
+# Drop vulnerability-scanner probes without sending a response. Nothing here
+# runs PHP or serves dotfiles, so none of these paths can be legitimate.
+(block_probes) {
+    @probes path_regexp (?i)(\.(php\d?|phtml|asp|aspx|jsp|cgi|env|sql|bak)($|/)|/\.(env|git|svn|hg|aws|ssh|docker|vscode|idea|ds_store|ht)|/(wp-|wordpress|phpmyadmin|cgi-bin|vendor/|actuator))
+    abort @probes
+}
+
 # Frontend - knok-fm.com
 knok-fm.com, www.knok-fm.com {
     # Redirect www to non-www
     @www host www.knok-fm.com
     redir @www https://knok-fm.com{uri} permanent
+
+    import block_probes
 
     # Serve frontend
     reverse_proxy web:80
@@ -10,11 +19,16 @@ knok-fm.com, www.knok-fm.com {
     # Enable gzip compression
     encode gzip
 
-    # Security headers
+    # Security headers. The janitor key lives in localStorage, so the CSP
+    # matters: only our own scripts run, and they can only call our API.
+    # Thumbnails are hotlinked from anywhere, hence img-src https:.
     header {
+        Strict-Transport-Security "max-age=31536000"
+        Content-Security-Policy "default-src 'self'; img-src 'self' https: data:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src 'self' https://api.knok-fm.com; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
         X-Content-Type-Options "nosniff"
         X-Frame-Options "DENY"
         Referrer-Policy "strict-origin-when-cross-origin"
+        -Server
     }
 
     # Logging
@@ -26,6 +40,8 @@ knok-fm.com, www.knok-fm.com {
 
 # API - api.knok-fm.com
 api.knok-fm.com {
+    import block_probes
+
     # Reverse proxy to API service
     reverse_proxy api:8080
 
@@ -34,7 +50,10 @@ api.knok-fm.com {
 
     # Security headers (CORS is handled by Go API middleware)
     header {
+        Strict-Transport-Security "max-age=31536000"
         X-Content-Type-Options "nosniff"
+        X-Robots-Tag "noindex"
+        -Server
     }
 
     # Logging
