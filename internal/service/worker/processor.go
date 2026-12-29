@@ -8,12 +8,14 @@ import (
 	"knock-fm/internal/pkg/urldetector"
 	"log/slog"
 	"net/http"
+	"os"
 	"regexp"
 	"strings"
 	"time"
 
 	"github.com/go-rod/rod"
 	"github.com/go-rod/rod/lib/launcher"
+	"github.com/go-rod/rod/lib/launcher/flags"
 	"github.com/go-rod/rod/lib/proto"
 	"golang.org/x/net/html"
 )
@@ -336,132 +338,6 @@ func (p *JobProcessor) findTitleInNode(n *html.Node) string {
 	return ""
 }
 
-// extractMetadataWithRod uses a headless browser to extract metadata from JavaScript-rendered pages
-func (p *JobProcessor) extractMetadataWithRod(ctx context.Context, url string) (map[string]string, error) {
-	p.logger.Info("Starting Rod-based metadata extraction", "url", url)
-
-	// Create context with timeout for Rod operations
-	rodCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-
-	// Launch headless browser with proper flags for JavaScript execution
-	l := launcher.New().
-		Bin("/usr/bin/chromium-browser"). // Use system Chromium in Alpine
-		Headless(true).
-		Set("no-sandbox").
-		Set("disable-web-security").
-		Set("disable-features", "VizDisplayCompositor").
-		Set("disable-extensions").
-		Set("disable-plugins")
-
-	p.logger.Info("Using Chromium browser", "path", "/usr/bin/chromium-browser")
-
-	defer l.Cleanup()
-
-	// Add timeout for browser launch
-	launchCtx, launchCancel := context.WithTimeout(rodCtx, 15*time.Second)
-	defer launchCancel()
-
-	p.logger.Info("Launching browser with Rod", "url", url)
-	controlURL, err := l.Context(launchCtx).Launch()
-	if err != nil {
-		return nil, fmt.Errorf("failed to launch browser (timeout after 15s): %w", err)
-	}
-	p.logger.Info("Browser launched successfully", "url", url, "control_url", controlURL)
-
-	// Connect to browser with timeout
-	browser := rod.New().ControlURL(controlURL)
-	connectCtx, connectCancel := context.WithTimeout(rodCtx, 10*time.Second)
-	defer connectCancel()
-
-	if err := browser.Context(connectCtx).Connect(); err != nil {
-		return nil, fmt.Errorf("failed to connect to browser (timeout after 10s): %w", err)
-	}
-	defer func() {
-		if err := browser.Close(); err != nil {
-			p.logger.Warn("Failed to close browser", "error", err)
-		}
-	}()
-	p.logger.Info("Connected to browser successfully", "url", url)
-
-	// Create page and navigate
-	p.logger.Info("Creating browser page", "url", url)
-	page, err := browser.Page(proto.TargetCreateTarget{URL: ""})
-	if err != nil {
-		return nil, fmt.Errorf("failed to create page: %w", err)
-	}
-	defer func() {
-		if err := page.Close(); err != nil {
-			p.logger.Warn("Failed to close page", "error", err)
-		}
-	}()
-
-	// Set user agent to mimic a real browser and avoid bot detection
-	p.logger.Info("Setting user agent", "url", url)
-	if err := page.SetUserAgent(&proto.NetworkSetUserAgentOverride{
-		UserAgent: browserUserAgent,
-	}); err != nil {
-		p.logger.Warn("Failed to set user agent", "error", err)
-	}
-
-	// Navigate to URL with proper error handling
-	p.logger.Info("Navigating to URL", "url", url)
-
-	// Use a more basic navigation approach with timeout
-	navCtx, navCancel := context.WithTimeout(rodCtx, 15*time.Second)
-	defer navCancel()
-
-	if err := page.Context(navCtx).Navigate(url); err != nil {
-		return nil, fmt.Errorf("failed to navigate to page: %w", err)
-	}
-	p.logger.Info("Page navigation completed", "url", url)
-
-	// Simple wait for load
-	if err := page.WaitLoad(); err != nil {
-		return nil, fmt.Errorf("failed to wait for page load: %w", err)
-	}
-	p.logger.Info("Page load completed", "url", url)
-
-	// Wait a fixed amount of time for JavaScript to execute
-	time.Sleep(3 * time.Second)
-	p.logger.Info("JavaScript wait completed", "url", url)
-
-	// Get the rendered HTML
-	html, err := page.HTML()
-	if err != nil {
-		return nil, fmt.Errorf("failed to get page HTML: %w", err)
-	}
-
-	// Debug: Log first 500 chars of HTML to see what Rod extracted
-	htmlPreview := html
-	if len(htmlPreview) > 500 {
-		htmlPreview = htmlPreview[:500] + "..."
-	}
-	p.logger.Debug("Rod HTML preview", "url", url, "html_start", htmlPreview)
-
-	// Parse the rendered HTML using existing HTML parsing logic
-	metadata, err := p.extractOgMetadataFromHTML(strings.NewReader(html))
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse metadata from rendered HTML: %w", err)
-	}
-
-	// Debug: Log what metadata was found
-	p.logger.Debug("Rod metadata parsed",
-		"url", url,
-		"metadata_count", len(metadata),
-		"has_title", metadata["title"] != "",
-		"has_description", metadata["description"] != "",
-		"has_image", metadata["image"] != "")
-
-	p.logger.Info("Rod extraction completed",
-		"url", url,
-		"title", metadata["title"],
-		"description", metadata["description"],
-		"image", metadata["image"])
-
-	return metadata, nil
-}
-
 // extractMetadataWithRodSimple uses the simplest possible Rod approach with proper error handling
 func (p *JobProcessor) extractMetadataWithRodSimple(ctx context.Context, url string) (map[string]string, error) {
 	p.logger.Info("Starting simple Rod metadata extraction", "url", url)
@@ -482,17 +358,23 @@ func (p *JobProcessor) extractMetadataWithRodSimple(ctx context.Context, url str
 
 	p.logger.Info("Using Chromium browser", "path", "/usr/bin/chromium-browser")
 
-	defer l.Cleanup()
-
 	// Launch browser
 	controlURL, err := l.Context(rodCtx).Launch()
 	if err != nil {
+		l.Kill()
+		os.RemoveAll(l.Get(flags.UserDataDir))
 		return nil, fmt.Errorf("failed to launch browser: %w", err)
 	}
+	// Kill before Cleanup, which waits for the browser to exit: a browser stuck on
+	// a bad page won't close when asked, and would leak itself and its profile.
+	defer func() {
+		l.Kill()
+		l.Cleanup()
+	}()
 	p.logger.Info("Browser launched successfully", "control_url", controlURL)
 
 	// Connect to browser
-	browser := rod.New().ControlURL(controlURL)
+	browser := rod.New().ControlURL(controlURL).Context(ctx) // ends with the job
 	if err := browser.Connect(); err != nil {
 		return nil, fmt.Errorf("failed to connect to browser: %w", err)
 	}

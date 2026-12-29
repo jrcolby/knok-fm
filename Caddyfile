@@ -33,7 +33,11 @@ knok-fm.com, www.knok-fm.com {
 
     # Logging
     log {
-        output file /data/access.log
+        output file /data/access.log {
+            roll_size 20MiB
+            roll_keep 5
+            roll_keep_for 720h # 30 days
+        }
         format json
     }
 }
@@ -58,7 +62,11 @@ api.knok-fm.com {
 
     # Logging
     log {
-        output file /data/api-access.log
+        output file /data/api-access.log {
+            roll_size 20MiB
+            roll_keep 5
+            roll_keep_for 720h # 30 days
+        }
         format json
     }
 }

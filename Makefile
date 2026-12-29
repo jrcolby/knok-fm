@@ -158,8 +158,11 @@ check-prod-config:
 
 deploy: check-prod-config ## Deploy to production (rebuild and restart all services)
 	@echo "🚀 Deploying to production..."
-	ssh $(PROD_SSH_HOST) 'cd $(PROD_APP_DIR) && git pull origin main && docker compose -f docker-compose.prod.yml build && docker compose -f docker-compose.prod.yml up -d --remove-orphans'
+	ssh $(PROD_SSH_HOST) 'cd $(PROD_APP_DIR) && git pull --ff-only origin main && ./scripts/deploy.sh'
 	@echo "✅ Deployment complete!"
+
+prod-cleanup: check-prod-config ## Free disk space on the server
+	ssh $(PROD_SSH_HOST) 'cd $(PROD_APP_DIR) && ./scripts/cleanup.sh'
 
 deploy-worker: check-prod-config ## Deploy only worker service
 	@echo "⚙️  Deploying worker..."

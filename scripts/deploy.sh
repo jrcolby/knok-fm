@@ -1,44 +1,31 @@
 #!/bin/bash
-set -e
+# Builds and restarts everything. Run on the server; `make deploy` does it for you.
+set -euo pipefail
+cd "$(dirname "$0")/.."
 
-echo "🚀 Knok FM Deployment Script"
-echo "================================"
+compose() { docker compose -f docker-compose.prod.yml "$@"; }
 
-# Check if .env.prod exists
 if [ ! -f .env.prod ]; then
-    echo "❌ Error: .env.prod file not found!"
-    echo "   Copy .env.prod.example to .env.prod and fill in your values"
+    echo "❌ .env.prod not found. Copy .env.prod.example and fill in your values."
     exit 1
 fi
 
-# Check if running as knokfm user
-if [ "$USER" != "knokfm" ] && [ "$USER" != "root" ]; then
-    echo "⚠️  Warning: Not running as 'knokfm' user"
-fi
-
-echo "📦 Pulling latest code..."
-git pull origin main
-
-echo "🏗️  Building Docker images..."
-docker compose -f docker-compose.prod.yml build --no-cache
-
-echo "🛑 Stopping existing services..."
-docker compose -f docker-compose.prod.yml down --remove-orphans
+# One at a time: the server has 1 GB of RAM. The site stays up while this runs.
+for service in api bot worker web; do
+    echo "🏗️  Building $service..."
+    # Keep the running version. To roll back: docker tag knok-fm-api:previous
+    # knok-fm-api (and so on), then docker compose up -d
+    if docker image inspect "knok-fm-$service" >/dev/null 2>&1; then
+        docker tag "knok-fm-$service" "knok-fm-$service:previous"
+    fi
+    compose build "$service"
+done
 
 echo "🚀 Starting services..."
-docker compose -f docker-compose.prod.yml up -d
+compose up -d --remove-orphans
+compose restart caddy # it doesn't notice Caddyfile changes by itself
 
-echo "⏳ Waiting for services to be healthy..."
-sleep 10
+echo "🧹 Cleaning up..."
+./scripts/cleanup.sh
 
-echo "📊 Service Status:"
-docker compose -f docker-compose.prod.yml ps
-
-echo ""
-echo "✅ Deployment complete!"
-echo ""
-echo "📝 Next steps:"
-echo "   - Check logs: docker compose -f docker-compose.prod.yml logs -f"
-echo "   - Verify API: curl https://api.knok-fm.com/health"
-echo "   - Visit site: https://knok-fm.com"
-echo ""
+compose ps

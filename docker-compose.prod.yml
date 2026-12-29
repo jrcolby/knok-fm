@@ -13,6 +13,11 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
 
   # Discord Bot Service
   bot:
@@ -44,6 +49,7 @@ services:
       context: .
       dockerfile: Dockerfile.worker
     restart: unless-stopped
+    init: true # reaps the processes Chromium leaves behind
     env_file: .env.prod
     depends_on:
       postgres:
