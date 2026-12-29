@@ -106,14 +106,14 @@ export function Header() {
 
           <button
             onClick={toggleKnockermix}
-            className={`flex items-center justify-center p-1.5 text-knok-accent hover:text-knok-accent/80 transition-opacity duration-300 cursor-pointer ${
+            className={`flex items-center justify-center p-2 text-knok-accent hover:text-knok-accent/80 transition-opacity duration-300 cursor-pointer ${
               isSearchOpen ? "opacity-0 pointer-events-none" : "opacity-100"
             }`}
             aria-label="Show only knockermixes"
             aria-pressed={knockermixOnly}
             title={knockermixOnly ? "Show all knoks" : "Show only knockermixes"}
           >
-            <KnockermixSmiley className="h-7 w-7" filled={knockermixOnly} />
+            <KnockermixSmiley className="h-5 w-5" filled={knockermixOnly} />
           </button>
 
           <button
