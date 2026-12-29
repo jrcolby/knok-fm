@@ -145,7 +145,33 @@
   }
 }
 
-/* Blobby gradient background animation */
+/* Dithered lava lamp, see lib/lava.ts */
+.lava-bg {
+  position: fixed;
+  inset: 0 0 auto;
+  height: 100vh;
+  height: 100lvh;
+  z-index: -1;
+  overflow: hidden;
+  pointer-events: none;
+  visibility: hidden;
+}
+.lava-bg canvas {
+  image-rendering: pixelated;
+  max-width: none;
+}
+.lava-on .lava-bg {
+  visibility: visible;
+}
+.lava-on .knok-gradient-bg {
+  background: none;
+  animation: none;
+}
+.lava-on .knok-gradient-bg::before {
+  display: none;
+}
+
+/* Blobby gradient background animation, for browsers that can't run the lava */
 .knok-gradient-bg {
   background: linear-gradient(
     45deg,

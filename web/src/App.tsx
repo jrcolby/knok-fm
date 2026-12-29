@@ -1,14 +1,22 @@
-import { Route, BrowserRouter as Router, Routes } from "react-router";
+import { Route, BrowserRouter as Router, Routes, useLocation } from "react-router";
 import { KnokTimeline } from "./pages/KnokTimeline";
 import { Header } from "./components/Header";
-import { AdminProvider } from "./contexts/AdminContext";
+import { LavaBackground } from "./components/LavaBackground";
+import { AdminProvider, useAdmin } from "./contexts/AdminContext";
 import { JanitorLogin } from "./pages/JanitorLogin";
+
+function Background() {
+  const { isAdmin } = useAdmin();
+  const { pathname } = useLocation();
+  return <LavaBackground paused={isAdmin || pathname === "/janitor"} />;
+}
 
 function App() {
   return (
     <AdminProvider>
       <Router>
-        <div className="min-h-screen bg-neutral-800 text-white">
+        <div className="min-h-screen bg-neutral-800 text-white isolate">
+          <Background />
           <Header />
           <main>
             <Routes>
